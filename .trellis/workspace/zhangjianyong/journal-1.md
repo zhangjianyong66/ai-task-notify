@@ -108,3 +108,25 @@
 ### Next Steps
 
 - None - task complete
+
+
+## Session 4: 完成 Wrapper 会话管理
+<!-- trellis-session: v=2 fp=05e70e3d6305cd35 -->
+
+**Date**: 2026-09-12
+**Task**: 完成 Wrapper 会话管理
+**Branch**: `main`
+
+### Summary
+
+完成 Codex wrapper 会话登记、列表与终止管理，补充测试和使用文档；质量检查通过。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `73e3a5b` | feat(wrapper): 增加 Codex 会话管理 |
+
+### Status
+
+[OK] **Completed**

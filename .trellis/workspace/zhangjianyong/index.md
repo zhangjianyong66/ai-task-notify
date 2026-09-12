@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 3
-- **Last Active**: 2026-07-23
+- **Total Sessions**: 4
+- **Last Active**: 2026-09-12
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~110 | Active |
+| `journal-1.md` | ~132 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 4 | 2026-09-12 | 完成 Wrapper 会话管理 | `73e3a5b` | `main` |
 | 3 | 2026-07-23 | 完成 Codex 通知一键配置 | `6d76353` | `main` |
 | 2 | 2026-07-17 | 完成 Codex 原生 Hooks 通知接入 | `4225293` | `main` |
 | 1 | 2026-07-17 | 完成项目规范引导任务 | `2e14481` | `main` |
