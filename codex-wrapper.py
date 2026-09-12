@@ -13,8 +13,17 @@ import subprocess
 import sys
 import threading
 import time
+import signal
+import tempfile
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    fcntl = None
 
 WRAPPER_PATH = Path(__file__).resolve()
 if str(WRAPPER_PATH.parent) not in sys.path:
@@ -31,6 +40,9 @@ POLL_INTERVAL_SECONDS = 0.2
 STARTUP_READ_BYTES = 64 * 1024
 LOG_MISSING_WARNING_SECONDS = 5.0
 LOG_ERROR_THROTTLE_SECONDS = 30.0
+SESSION_CLOSE_TIMEOUT_SECONDS = 3.0
+SESSION_STATE_ENV = "XDG_STATE_HOME"
+SESSION_STATE_NAME = "ai-task-notify/sessions.json"
 MAX_DEDUPE_ITEMS = 256
 QUESTION_MARKER_PATTERN = re.compile(
     r"ToolCall:\s+(?P<tool_name>request_user_input|AskUserQuestion)\s+"
@@ -40,6 +52,200 @@ HTTP_STATUS_PATTERN = re.compile(
     r"(?i)(?:http(?:\s+status)?|status(?:\s+code)?)\D{0,12}([1-5]\d{2})"
 )
 COMMON_HTTP_STATUS_PATTERN = re.compile(r"\b(401|403|408|409|429|5\d{2})\b")
+
+
+def get_session_state_path(env: dict | None = None) -> Path:
+    env = os.environ if env is None else env
+    root = env.get(SESSION_STATE_ENV)
+    if root:
+        return Path(root).expanduser() / SESSION_STATE_NAME
+    home = Path(env.get("HOME", str(Path.home()))).expanduser()
+    return home / ".local" / "state" / SESSION_STATE_NAME
+
+
+def _ensure_session_dir(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.chmod(0o700)
+    except OSError:
+        pass
+
+
+@contextmanager
+def _session_file_lock(path: Path):
+    """Serialize state-file replacements across wrapper processes."""
+    _ensure_session_dir(path)
+    lock_path = path.with_name(f".{path.name}.lock")
+    handle = lock_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            lock_path.chmod(0o600)
+        except OSError:
+            pass
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
+def load_sessions(path: Path) -> list[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"cannot read session state: {exc}") from exc
+    return data if isinstance(data, list) else []
+
+
+def save_sessions(path: Path, sessions: list[dict]) -> None:
+    with _session_file_lock(path):
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(sessions, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fchmod(handle.fileno(), 0o600)
+            os.replace(temporary, path)
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+
+def process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    except OSError:
+        return False
+    return True
+
+
+def prune_sessions(path: Path, sessions: list[dict]) -> list[dict]:
+    live = []
+    for item in sessions:
+        try:
+            if isinstance(item, dict) and process_alive(int(item.get("pid", -1))):
+                live.append(item)
+        except (TypeError, ValueError):
+            continue
+    if live != sessions:
+        save_sessions(path, live)
+    return live
+
+
+def register_session(path: Path, pid: int, args: list[str]) -> dict:
+    sessions = prune_sessions(path, load_sessions(path))
+    session = {
+        "id": uuid.uuid4().hex[:8],
+        "pid": pid,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "cwd": os.getcwd(),
+        "command": " ".join(args)[:300],
+    }
+    save_sessions(path, [*sessions, session])
+    return session
+
+
+def unregister_session(path: Path, session_id: str) -> None:
+    try:
+        sessions = load_sessions(path)
+        save_sessions(
+            path,
+            [item for item in sessions if isinstance(item, dict) and item.get("id") != session_id],
+        )
+    except (OSError, RuntimeError):
+        pass
+
+
+def list_sessions(path: Path, output=None) -> int:
+    output = sys.stdout if output is None else output
+    sessions = prune_sessions(path, load_sessions(path))
+    if not sessions:
+        print("没有正在运行的 Codex 会话。", file=output)
+        return 0
+    print("ID       PID      启动时间                    工作目录", file=output)
+    for item in sessions:
+        print(f"{item['id']:<8} {item['pid']:<8} {item.get('started_at', '-'):<27} {item.get('cwd', '-')}", file=output)
+    return 0
+
+
+def terminate_session(item: dict, timeout: float = SESSION_CLOSE_TIMEOUT_SECONDS) -> tuple[bool, str]:
+    pid = int(item["pid"])
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True, "已结束"
+    except OSError as exc:
+        return False, str(exc)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and process_alive(pid):
+        time.sleep(0.05)
+    if process_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True, "已关闭"
+        except OSError as exc:
+            return False, str(exc)
+    return True, "已关闭"
+
+
+def close_sessions(path: Path, ids: list[str], confirm: bool = True, input_stream=None, output=None) -> int:
+    input_stream = sys.stdin if input_stream is None else input_stream
+    output = sys.stdout if output is None else output
+    sessions = prune_sessions(path, load_sessions(path))
+    selected = [item for item in sessions if item.get("id") in ids]
+    if not selected:
+        print("未找到指定的运行会话。", file=output)
+        return 0 if not ids else 1
+    if confirm:
+        answer = input(f"确认关闭 {len(selected)} 个会话？[y/N] ",) if input_stream is sys.stdin else input_stream.readline()
+        if answer.strip().lower() not in {"y", "yes"}:
+            print("已取消。", file=output)
+            return 0
+    remaining = [item for item in sessions if item.get("id") not in ids]
+    status = 0
+    for item in selected:
+        ok, message = terminate_session(item)
+        print(f"{item['id']}: {message}", file=output)
+        if not ok:
+            remaining.append(item)
+            status = 1
+    save_sessions(path, remaining)
+    return status
+
+
+def session_command(args: list[str], env: dict | None = None, input_stream=None, output=None) -> int:
+    env = os.environ if env is None else env
+    output = sys.stdout if output is None else output
+    path = get_session_state_path(env)
+    if not args or args == ["list"]:
+        return list_sessions(path, output)
+    if args[0] != "close":
+        print("用法: codex session [list|close]", file=sys.stderr)
+        return 2
+    yes = "--yes" in args
+    targets = [arg for arg in args[1:] if arg != "--yes"]
+    sessions = prune_sessions(path, load_sessions(path))
+    if "--all" in targets:
+        ids = [item["id"] for item in sessions]
+    elif targets:
+        ids = targets
+    else:
+        print("选择要关闭的会话（编号，逗号分隔）：", file=output)
+        for index, item in enumerate(sessions, 1):
+            print(f"{index}. {item['id']} PID={item['pid']} cwd={item.get('cwd', '-')}", file=output)
+        raw = (input_stream or sys.stdin).readline()
+        ids = [sessions[int(value.strip()) - 1]["id"] for value in raw.split(",") if value.strip().isdigit() and 0 < int(value.strip()) <= len(sessions)]
+    return close_sessions(path, ids, confirm=not yes, input_stream=input_stream, output=output)
 
 
 def get_log_path(env: dict | None = None) -> Path:
@@ -415,6 +621,8 @@ def monitor_log(stop_event: threading.Event, log_path: Path, notify_script: Path
 
 def main() -> int:
     env = os.environ.copy()
+    if sys.argv[1:2] == ["session"]:
+        return session_command(sys.argv[2:], env)
     real_codex_bin = find_real_codex(env)
     if real_codex_bin is None:
         print(
@@ -435,7 +643,17 @@ def main() -> int:
     monitor.start()
 
     process = subprocess.Popen([str(real_codex_bin), *sys.argv[1:]], env=env)
-    return_code = process.wait()
+    state_path = get_session_state_path(env)
+    session = None
+    try:
+        session = register_session(state_path, process.pid, sys.argv[1:])
+    except (OSError, RuntimeError) as exc:
+        print(f"codex-wrapper: session registration failed: {exc}", file=sys.stderr)
+    try:
+        return_code = process.wait()
+    finally:
+        if session is not None:
+            unregister_session(state_path, session["id"])
 
     stop_event.set()
     monitor.join(timeout=1)

@@ -4,8 +4,8 @@ import os
 import stat
 import tempfile
 import unittest
-from contextlib import redirect_stderr
 from io import StringIO
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -169,6 +169,20 @@ class CodexFailureParserTest(unittest.TestCase):
 
 
 class CodexWrapperRuntimeTest(unittest.TestCase):
+    def test_session_state_path_uses_xdg_state_home(self):
+        self.assertEqual(
+            codex_wrapper.get_session_state_path({"XDG_STATE_HOME": "/tmp/state"}),
+            Path("/tmp/state/ai-task-notify/sessions.json"),
+        )
+
+    def test_list_sessions_prunes_dead_processes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "sessions.json"
+            codex_wrapper.save_sessions(path, [{"id": "dead", "pid": 99999999}])
+            output = StringIO()
+            self.assertEqual(codex_wrapper.list_sessions(path, output), 0)
+            self.assertIn("没有正在运行", output.getvalue())
+
     def test_bounded_seen_evicts_oldest_key(self):
         seen = codex_wrapper.BoundedSeen(max_items=2)
 

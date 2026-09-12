@@ -138,6 +138,19 @@ wrapper 支持以下覆盖项：
 - `CODEX_WRAPPER_LOG_PATH`：覆盖 `codex-tui.log` 路径
 - `CODEX_WRAPPER_NOTIFY_SCRIPT`：覆盖通知脚本路径
 
+### 管理运行会话
+
+wrapper 会登记由它启动的运行中 Codex 会话，可从任意终端管理：
+
+```bash
+codex session
+codex session close
+codex session close --all
+codex session close <会话ID> --yes
+```
+
+`codex session close` 默认交互式选择并要求确认；关闭先发送 `SIGTERM`，等待最多 3 秒后对仍存活的进程发送 `SIGKILL`。会话状态保存在 `${XDG_STATE_HOME:-$HOME/.local/state}/ai-task-notify/sessions.json`。
+
 ## Claude Code
 
 在 Claude Code 的用户设置中配置 `Stop` hook，并使用仓库内 `notify.py` 的绝对路径：
