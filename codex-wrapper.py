@@ -38,7 +38,7 @@ LOG_PATH_ENV = "CODEX_WRAPPER_LOG_PATH"
 NOTIFY_SCRIPT_ENV = "CODEX_WRAPPER_NOTIFY_SCRIPT"
 POLL_INTERVAL_SECONDS = 0.2
 STARTUP_READ_BYTES = 64 * 1024
-LOG_MISSING_WARNING_SECONDS = 5.0
+LOG_MISSING_WARNING_SECONDS = 30.0
 LOG_ERROR_THROTTLE_SECONDS = 30.0
 SESSION_CLOSE_TIMEOUT_SECONDS = 3.0
 SESSION_STATE_ENV = "XDG_STATE_HOME"
@@ -635,14 +635,13 @@ def main() -> int:
     notify_script = get_notify_script(env)
 
     stop_event = threading.Event()
+    process = subprocess.Popen([str(real_codex_bin), *sys.argv[1:]], env=env)
     monitor = threading.Thread(
         target=monitor_log,
         args=(stop_event, log_path, notify_script),
         daemon=True,
     )
     monitor.start()
-
-    process = subprocess.Popen([str(real_codex_bin), *sys.argv[1:]], env=env)
     state_path = get_session_state_path(env)
     session = None
     try:

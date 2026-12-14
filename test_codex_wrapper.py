@@ -7,6 +7,7 @@ import unittest
 from io import StringIO
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import Mock
 from unittest.mock import patch
 
 
@@ -73,6 +74,37 @@ class CodexWrapperConfigTest(unittest.TestCase):
             codex_wrapper.find_real_codex(env, path_env="", wrapper_path=MODULE_PATH),
             Path("/opt/codex/bin/codex"),
         )
+
+
+class CodexLogMonitorTest(unittest.TestCase):
+    def test_missing_log_warning_waits_for_grace_period_and_emits_once(self):
+        stop_event = Mock()
+        stop_event.is_set.side_effect = [False, False, False, True]
+        stderr = StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = Path(tmpdir) / "codex-tui.log"
+            with patch.object(codex_wrapper.time, "monotonic", side_effect=[0.0, 10.0, 30.1, 31.0]):
+                with redirect_stderr(stderr):
+                    codex_wrapper.monitor_log(stop_event, log_path, Path("/tmp/notify.py"))
+
+        self.assertEqual(stderr.getvalue().count("log file not found"), 1)
+
+    def test_log_created_before_grace_period_prevents_missing_warning(self):
+        stop_event = Mock()
+        stop_event.is_set.side_effect = [False, False, True]
+        stderr = StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = Path(tmpdir) / "codex-tui.log"
+
+            def create_log(_timeout):
+                log_path.write_text("", encoding="utf-8")
+
+            stop_event.wait.side_effect = create_log
+            with patch.object(codex_wrapper.time, "monotonic", side_effect=[0.0, 29.9]):
+                with redirect_stderr(stderr):
+                    codex_wrapper.monitor_log(stop_event, log_path, Path("/tmp/notify.py"))
+
+        self.assertNotIn("log file not found", stderr.getvalue())
 
 
 class CodexQuestionParserTest(unittest.TestCase):
@@ -225,6 +257,39 @@ class CodexWrapperRuntimeTest(unittest.TestCase):
         self.assertEqual(payload["type"], "question-required")
         self.assertEqual(payload["thread_id"], "thread-1")
 
+
+    def test_monitor_starts_after_codex_process_is_spawned(self):
+        order = []
+        process = Mock()
+        process.pid = 123
+        process.wait.return_value = 0
+        monitor = Mock()
+        monitor.start.side_effect = lambda: order.append("monitor")
+
+        def spawn_process(*_args, **_kwargs):
+            order.append("codex")
+            return process
+
+        with patch.object(codex_wrapper, "find_real_codex", return_value=Path("/usr/bin/codex")):
+            with patch.object(codex_wrapper, "get_log_path", return_value=Path("/tmp/codex-tui.log")):
+                with patch.object(codex_wrapper, "get_notify_script", return_value=Path("/tmp/notify.py")):
+                    with patch.object(codex_wrapper.subprocess, "Popen", side_effect=spawn_process):
+                        with patch.object(codex_wrapper.threading, "Thread", return_value=monitor):
+                            with patch.object(codex_wrapper, "register_session", return_value=None):
+                                with patch.object(codex_wrapper.sys, "argv", ["codex-wrapper.py"]):
+                                    self.assertEqual(codex_wrapper.main(), 0)
+
+        self.assertEqual(order, ["codex", "monitor"])
+
+    def test_failed_codex_spawn_does_not_start_monitor(self):
+        with patch.object(codex_wrapper, "find_real_codex", return_value=Path("/usr/bin/codex")):
+            with patch.object(codex_wrapper.subprocess, "Popen", side_effect=OSError("spawn failed")):
+                with patch.object(codex_wrapper.threading, "Thread") as thread:
+                    with patch.object(codex_wrapper.sys, "argv", ["codex-wrapper.py"]):
+                        with self.assertRaises(OSError):
+                            codex_wrapper.main()
+
+        thread.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

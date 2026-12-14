@@ -35,6 +35,7 @@
 - wrapper 不解析审批日志；审批只走 `PermissionRequest`。
 - `stream disconnected - retrying...` 等中间重试不通知，只有 `Turn error:` 进入最终失败转换。
 - 后台通知使用参数列表、空设备和独立会话启动，不等待 webhook/SMTP。
+- wrapper 在真实 Codex 进程成功启动后开始监视日志；日志持续缺失 30 秒时，每个 wrapper 实例提示一次。
 - 配置覆盖项：`CODEX_WRAPPER_REAL_CODEX`、`CODEX_WRAPPER_LOG_PATH`、`CODEX_WRAPPER_NOTIFY_SCRIPT`。
 - 用户级配置需要 `log_dir`；用户级 hook 放在 `~/.codex/hooks.json`，修改后由用户在 `/hooks` 信任。
 
@@ -46,7 +47,7 @@
 | hook 事件不是 `PermissionRequest` | 静默退出 0 |
 | 可选描述缺失或 MCP 参数形状不同 | 使用安全默认值或参数名摘要，仍退出 0 |
 | 后台进程启动失败 | 调用方 stderr 诊断，不改变 hook 或真实 Codex 退出码 |
-| 日志长期不存在 | wrapper 提示显式配置 `log_dir`，只提示一次 |
+| Codex 启动后日志持续缺失 30 秒 | wrapper 提示显式配置 `log_dir`，每个 wrapper 实例只提示一次 |
 | 日志读取失败 | 按时间节流诊断，继续轮询 |
 | 已知提问/错误标记无法解析 | 一次性兼容性警告，继续 Codex |
 | 中间流重试 | 忽略，不发送通知 |
