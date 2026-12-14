@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """
-Wrap the real codex binary and emit notifications for key Codex interaction
-events not covered by native hooks, such as structured user questions and
-final upstream response failures.
+Wrap the real Codex CLI, manage its running sessions, and notify on final
+upstream response failures.
 """
 
 from collections import OrderedDict
@@ -29,13 +28,13 @@ WRAPPER_PATH = Path(__file__).resolve()
 if str(WRAPPER_PATH.parent) not in sys.path:
     sys.path.insert(0, str(WRAPPER_PATH.parent))
 
+from notify import get_notify_script
 from notify import sanitize_error_summary
 from notify import start_background_notification
 
 
 REAL_CODEX_ENV = "CODEX_WRAPPER_REAL_CODEX"
 LOG_PATH_ENV = "CODEX_WRAPPER_LOG_PATH"
-NOTIFY_SCRIPT_ENV = "CODEX_WRAPPER_NOTIFY_SCRIPT"
 POLL_INTERVAL_SECONDS = 0.2
 STARTUP_READ_BYTES = 64 * 1024
 LOG_MISSING_WARNING_SECONDS = 30.0
@@ -44,9 +43,6 @@ SESSION_CLOSE_TIMEOUT_SECONDS = 3.0
 SESSION_STATE_ENV = "XDG_STATE_HOME"
 SESSION_STATE_NAME = "ai-task-notify/sessions.json"
 MAX_DEDUPE_ITEMS = 256
-QUESTION_MARKER_PATTERN = re.compile(
-    r"ToolCall:\s+(?P<tool_name>request_user_input|AskUserQuestion)\s+"
-)
 LOG_FIELD_PATTERNS = {}
 HTTP_STATUS_PATTERN = re.compile(
     r"(?i)(?:http(?:\s+status)?|status(?:\s+code)?)\D{0,12}([1-5]\d{2})"
@@ -261,15 +257,6 @@ def get_log_path(env: dict | None = None) -> Path:
     return home / ".codex" / "log" / "codex-tui.log"
 
 
-def get_notify_script(env: dict | None = None) -> Path:
-    env = os.environ if env is None else env
-    configured = env.get(NOTIFY_SCRIPT_ENV)
-    if configured:
-        return Path(configured).expanduser()
-
-    return WRAPPER_PATH.with_name("notify.py").resolve()
-
-
 def _is_executable(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
@@ -316,62 +303,6 @@ def extract_log_field(line: str, field: str, default: str = "N/A") -> str:
     if not match:
         return default
     return (match.group(1) or match.group(2) or default).rstrip(",")
-
-
-def extract_json_object(text: str, start: int) -> dict | None:
-    object_start = text.find("{", start)
-    if object_start < 0:
-        return None
-    try:
-        payload, _ = json.JSONDecoder().raw_decode(text[object_start:])
-    except json.JSONDecodeError:
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def parse_question_toolcall(line: str):
-    if "ToolCall: request_user_input " not in line and "ToolCall: AskUserQuestion " not in line:
-        return None
-
-    match = QUESTION_MARKER_PATTERN.search(line)
-    if not match:
-        return None
-
-    payload = extract_json_object(line, match.end())
-    if payload is None:
-        return None
-
-    questions = payload.get("questions")
-    if not isinstance(questions, list) or not questions:
-        return None
-
-    first_question = questions[0] if isinstance(questions[0], dict) else {}
-    if not first_question:
-        return None
-
-    options = first_question.get("options") or []
-    option_labels = [
-        option.get("label", "").strip()
-        for option in options
-        if isinstance(option, dict) and option.get("label")
-    ]
-
-    return {
-        "thread_id": extract_log_field(line, "thread_id"),
-        "turn_id": extract_log_field(
-            line,
-            "turn_id",
-            extract_log_field(line, "sub_id"),
-        ),
-        "cwd": extract_log_field(line, "cwd"),
-        "tool_name": match.group("tool_name"),
-        "question_count": len(questions),
-        "question_header": first_question.get("header", ""),
-        "question_id": first_question.get("id", ""),
-        "question_text": first_question.get("question", ""),
-        "option_labels": option_labels,
-        "questions": questions,
-    }
 
 
 def extract_http_status(text: str) -> int | None:
@@ -582,24 +513,6 @@ def monitor_log(stop_event: threading.Event, log_path: Path, notify_script: Path
             pending = lines.pop()
 
         for line in lines:
-            question_event = parse_question_toolcall(line)
-            if question_event:
-                dedupe_key = (
-                    "question-required",
-                    question_event["thread_id"],
-                    question_event["question_id"],
-                    question_event["question_text"],
-                    tuple(question_event["option_labels"]),
-                )
-                if seen.add(dedupe_key):
-                    send_notification("question-required", question_event, notify_script)
-            elif "ToolCall: request_user_input " in line or "ToolCall: AskUserQuestion " in line:
-                emit_once(
-                    one_time_diagnostics,
-                    "question-parse",
-                    "codex-wrapper: recognized question tool log but could not parse its JSON; Codex log format may have changed",
-                )
-
             failure_event = parse_upstream_failure(line)
             if failure_event:
                 dedupe_key = (

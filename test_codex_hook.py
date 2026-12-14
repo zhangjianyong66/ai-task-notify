@@ -5,12 +5,39 @@ from contextlib import redirect_stderr
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
+from unittest.mock import patch
 
 
 MODULE_PATH = Path(__file__).with_name("codex-hook.py")
 SPEC = importlib.util.spec_from_file_location("codex_hook", MODULE_PATH)
 codex_hook = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(codex_hook)
+
+
+def question_hook_payload(tool_name="request_user_input"):
+    return {
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool_name,
+        "session_id": "thread-1",
+        "turn_id": "turn-1",
+        "cwd": "/workspace",
+        "tool_input": {
+            "questions": [
+                {
+                    "header": "范围",
+                    "id": "scope",
+                    "question": "选择范围",
+                    "options": [
+                        {"label": " 最小 ", "description": "仅修复问题"},
+                        {"label": 42},
+                        {"label": "完整"},
+                    ],
+                },
+                {"question": "第二个问题"},
+            ],
+        },
+    }
 
 
 class CodexHookParserTest(unittest.TestCase):
@@ -53,8 +80,53 @@ class CodexHookParserTest(unittest.TestCase):
             "hook_event_name": "Stop",
         }))
 
+    def test_question_hook_maps_both_tool_names_to_a_summary(self):
+        for tool_name in ("request_user_input", "AskUserQuestion"):
+            with self.subTest(tool_name=tool_name):
+                event = codex_hook.parse_question_request(question_hook_payload(tool_name))
+                self.assertEqual(event, {
+                    "source": "codex-hook",
+                    "type": "question-required",
+                    "thread_id": "thread-1",
+                    "turn_id": "turn-1",
+                    "cwd": "/workspace",
+                    "tool_name": tool_name,
+                    "question_count": 2,
+                    "question_header": "范围",
+                    "question_id": "scope",
+                    "question_text": "选择范围",
+                    "option_labels": ["最小", "完整"],
+                })
+
+    def test_question_hook_ignores_other_tools_and_invalid_questions(self):
+        self.assertIsNone(codex_hook.parse_question_request(question_hook_payload("request_user_input_async")))
+        for questions in (None, [], [None], [{}], [{"question": " "}]):
+            with self.subTest(questions=questions):
+                payload = question_hook_payload()
+                payload["tool_input"]["questions"] = questions
+                self.assertIsNone(codex_hook.parse_question_request(payload))
+
 
 class CodexHookMainTest(unittest.TestCase):
+    def test_repeated_question_calls_use_override_and_quietly_report_launch_failure(self):
+        starter = Mock(side_effect=[(True, ""), (False, "test failure")])
+        raw = json.dumps(question_hook_payload())
+        stdout = StringIO()
+        stderr = StringIO()
+        with (
+            patch.dict("os.environ", {"CODEX_WRAPPER_NOTIFY_SCRIPT": "/tmp/test-notify.py"}),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            self.assertEqual(codex_hook.main(StringIO(raw), starter), 0)
+            self.assertEqual(codex_hook.main(StringIO(raw), starter), 0)
+
+        self.assertEqual(starter.call_count, 2)
+        self.assertEqual(starter.call_args_list[0], starter.call_args_list[1])
+        self.assertEqual(starter.call_args.args[1], Path("/tmp/test-notify.py"))
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("notify launch failed: test failure", stderr.getvalue())
+
     def test_main_starts_one_notification_without_stdout(self):
         calls = []
 

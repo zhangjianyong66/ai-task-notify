@@ -1,12 +1,12 @@
 # ai-task-notify
 
-为 Claude Code、Kimi CLI 和 Codex CLI 发送任务完成、审批等待、用户提问等待及上游失败通知。通知渠道支持企业微信、飞书、钉钉和邮件，全部使用 Python 标准库实现。
+为 Claude Code、Kimi CLI 和 Codex CLI 发送任务完成、审批等待、用户提问及上游失败通知。通知渠道支持企业微信、飞书、钉钉和邮件，全部使用 Python 标准库实现。
 
 ## 环境要求
 
 - Python 3.10+
 - 已配置的群机器人 Webhook 或 SMTP 账号
-- Codex 原生 hooks 需要 Codex CLI 0.144.5+
+- Codex CLI 0.172.0+
 
 ## Codex 一键配置
 
@@ -16,7 +16,7 @@ Linux + Bash 用户推荐从仓库根目录运行统一入口：
 ./setup.sh install
 ```
 
-向导会配置通知渠道、Codex `notify`、`PermissionRequest` hook、wrapper shim 和 Bash PATH。已有完整 `.env` 默认复用；敏感字段使用隐藏输入，配置文件权限固定为 `0600`。安装器不会安装或升级 Python、Codex、Node/npm，也不会使用 `sudo`。
+向导会配置通知渠道、Codex `notify`、审批和提问 hook、wrapper shim 和 Bash PATH。已有完整 `.env` 默认复用。敏感字段使用隐藏输入，配置文件权限固定为 `0600`。安装器不会安装或升级 Python、Codex、Node/npm，也不会使用 `sudo`。
 
 常用命令：
 
@@ -36,6 +36,10 @@ Linux + Bash 用户推荐从仓库根目录运行统一入口：
 - 卸载默认保留 `.env`、普通备份及用户后来修改的冲突项。
 
 安装状态位于 `${XDG_STATE_HOME:-$HOME/.local/state}/ai-task-notify/install-state.json`。安装完成表示自动配置成功；新增 hook 仍需用户进入 Codex `/hooks` 页面审核并信任，这属于安装后的人工安全步骤，不影响安装成功码。
+
+### 从提问日志检测升级
+
+确认 Codex CLI 已达到 `0.172.0`，运行 `./setup.sh install`，在 Codex 的 `/hooks` 中信任新增的 `PreToolUse`，再重启旧 wrapper 启动的会话。新版 wrapper 启动后，提问通知需等新 hook 获信任才生效。信任操作会写入 `config.toml`。如果该文件的内容因此与安装记录不同，`check` 会报告安装状态差异，卸载会保留该文件并返回非零。
 
 以下手工配置章节保留用于排障和理解接入结构。
 
@@ -57,13 +61,13 @@ NOTIFY_CHANNELS=wecom,feishu,dingtalk,email
 
 ## Codex 通知架构
 
-Codex 0.144.5+ 使用三个入口，避免重复通知：
+Codex 通知入口如下。
 
 | 事件 | 入口 | 说明 |
 | --- | --- | --- |
 | 任务完成 | Codex 原生 `notify` | 唯一的完成通知入口 |
 | 审批等待 | 原生 `PermissionRequest` hook | 使用结构化 hook JSON，不依赖日志文本 |
-| 用户提问等待 | `codex-wrapper.py` | 补充原生 hooks 尚未提供的事件 |
+| 用户提问 | 原生 `PreToolUse` hook | 提问工具执行前提醒，每次有效调用发一条 |
 | 上游最终失败 | `codex-wrapper.py` | 只通知最终 `Turn error:`，忽略中间重试 |
 
 ### 1. 配置完成通知和日志
@@ -77,7 +81,7 @@ log_dir = "/home/your-user/.codex/log"
 
 显式设置 `log_dir` 才会生成 wrapper 使用的明文 `codex-tui.log`。完成通知不要再配置 `Stop` hook，否则可能重复发送。
 
-### 2. 配置审批通知
+### 2. 配置审批与提问通知
 
 创建或合并用户级 `~/.codex/hooks.json`：
 
@@ -95,12 +99,25 @@ log_dir = "/home/your-user/.codex/log"
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(request_user_input|AskUserQuestion)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /absolute/path/to/ai-task-notify/codex-hook.py",
+            "timeout": 5,
+            "statusMessage": "Sending question notification"
+          }
+        ]
+      }
     ]
   }
 }
 ```
 
-省略 `matcher` 表示覆盖所有受支持的审批工具。不要配置 handler 的 `async` 字段：当前 Codex 会跳过这类 handler；`codex-hook.py` 会自行后台启动通知并立即退出。
+`PermissionRequest` 省略 `matcher` 可覆盖所有受支持的审批工具。`PreToolUse` 匹配官方工具 `request_user_input`，也接受客户端通过 hook 提供的兼容名称 `AskUserQuestion`。异步提问工具 `request_user_input_async` 不触发该通知。两个 hook 均使用同步 handler，由 `codex-hook.py` 启动独立通知进程后立即退出。
 
 非托管 hook 新增或修改后，必须进入 Codex CLI 的 `/hooks` 页面审核并信任，未信任时 Codex 会跳过它。
 
@@ -127,16 +144,15 @@ export PATH="$HOME/.local/codex-wrapper-bin:$PATH"
 ```bash
 command -v codex
 codex --version
-~/.local/bin/codex --version
 ```
 
-`codex` 应指向 wrapper shim；`~/.local/bin/codex` 保持为官方入口，可在 wrapper 或日志解析出现问题时直接绕过。
+`codex` 应指向 wrapper shim。排查 wrapper 时，可直接运行官方 Codex 安装目录里的可执行文件。
 
 wrapper 支持以下覆盖项：
 
 - `CODEX_WRAPPER_REAL_CODEX`：显式指定真实 Codex
 - `CODEX_WRAPPER_LOG_PATH`：覆盖 `codex-tui.log` 路径
-- `CODEX_WRAPPER_NOTIFY_SCRIPT`：覆盖通知脚本路径
+- `CODEX_WRAPPER_NOTIFY_SCRIPT`：覆盖提问和上游最终失败的通知脚本路径
 
 ### 管理运行会话
 
@@ -192,12 +208,12 @@ python3 codex-wrapper.py --version
 - 上游失败通知会移除 URL 查询参数并遮盖 Authorization、Bearer Token、API key、密码和疑似长密钥。
 - hook 和 wrapper 不发送完整请求头、响应体、模型上下文或完整工具参数。
 - 通知进程后台启动，网络或 SMTP 超时不会阻断 Codex，也不会改变真实 Codex 的退出码。
-- wrapper 只兼容 Codex 0.144.5+ 的当前日志标记；升级后如果格式变化，会向 stderr 输出一次诊断并继续运行 Codex。
+- wrapper 通过 Codex TUI 的 `Turn error:` 日志标记检测最终失败。识别到标记但无法解析时，会向 stderr 输出一次诊断并继续运行 Codex。
 - 没有持久队列，机器立即关闭时可能丢失尚未完成的通知。
 
 ## 回滚
 
-- 直接运行 `~/.local/bin/codex` 绕过 wrapper。
-- 从 PATH 中移除 `~/.local/codex-wrapper-bin` 可恢复官方 Codex 为默认入口。
-- 从 `~/.codex/hooks.json` 移除或禁用 `PermissionRequest` hook 可停用审批通知。
+- 临时绕过 wrapper 时，直接运行官方 Codex 安装目录里的可执行文件。
+- 使用一键配置部署时，可用 `./setup.sh uninstall` 恢复原配置和 PATH。
+- 从 `~/.codex/hooks.json` 移除或禁用本项目的 `PermissionRequest` 或 `PreToolUse` hook，可分别停用审批或提问通知。
 - 原生 `notify` 可以独立保留；停用 wrapper 后也可按需移除 `log_dir`。

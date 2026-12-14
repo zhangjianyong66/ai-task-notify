@@ -36,6 +36,7 @@ from typing import Optional
 MAX_COMMAND_PREVIEW = 300
 MAX_ERROR_SUMMARY = 300
 MAX_MESSAGE_PREVIEW = 500
+NOTIFY_SCRIPT_ENV = "CODEX_WRAPPER_NOTIFY_SCRIPT"
 
 SENSITIVE_QUOTED_ASSIGNMENT_PATTERN = re.compile(
     r"(?i)([\"']?(?:authorization|api[_-]?key|token|secret|password)[\"']?"
@@ -329,6 +330,14 @@ def sanitize_error_summary(text: str, limit: int = MAX_ERROR_SUMMARY) -> str:
     return truncate_text(summary, limit)
 
 
+def get_notify_script(env: dict | None = None) -> Path:
+    env = os.environ if env is None else env
+    configured = env.get(NOTIFY_SCRIPT_ENV)
+    if configured:
+        return Path(configured).expanduser()
+    return Path(__file__).resolve()
+
+
 def start_background_notification(
     data: dict,
     notify_script: Path | str | None = None,
@@ -453,7 +462,7 @@ def format_message(source: str, event_type: str, data: dict) -> tuple:
 **审批原因**: {truncate_text(data.get('description', data.get('justification', '(无)')), 300)}
 **调用摘要**: `{truncate_text(data.get('command') or data.get('tool_input_summary') or data.get('cmd') or '(无)')}`"""
         elif event_type == "question-required":
-            title = "❓ Codex 正在等你回答"
+            title = "❓ Codex 发起了提问"
             content = f"""**时间**: {now}
 **工作目录**: {data.get('cwd', 'N/A')}
 **线程**: {data.get('thread_id', 'N/A')}
@@ -535,7 +544,7 @@ def parse_input() -> tuple:
             # Codex 只处理已知事件
             if source == "codex" and event_type != "agent-turn-complete":
                 return source, event_type, None
-            if source == "codex-hook" and event_type != "approval-required":
+            if source == "codex-hook" and event_type not in {"approval-required", "question-required"}:
                 return source, event_type, None
             if source == "codex-wrapper" and event_type not in {
                 "question-required",

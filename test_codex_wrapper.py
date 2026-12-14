@@ -1,5 +1,4 @@
 import importlib.util
-import json
 import os
 import stat
 import tempfile
@@ -107,63 +106,27 @@ class CodexLogMonitorTest(unittest.TestCase):
         self.assertNotIn("log file not found", stderr.getvalue())
 
 
-class CodexQuestionParserTest(unittest.TestCase):
-    def make_payload(self):
-        return {
-            "questions": [
-                {
-                    "header": "范围",
-                    "id": "scope",
-                    "question": "选择范围",
-                    "options": [
-                        {"label": "最小", "description": "仅修复问题"},
-                        {"label": "完整", "description": "同时重构"},
-                    ],
-                }
-            ]
-        }
-
-    def test_question_parser_accepts_fields_after_json(self):
-        line = (
-            "INFO codex_core: ToolCall: request_user_input "
-            f"{json.dumps(self.make_payload(), ensure_ascii=False)} "
-            "thread_id=thread-1 turn_id=turn-1 cwd=/workspace\n"
-        )
-
-        event = codex_wrapper.parse_question_toolcall(line)
-
-        self.assertEqual(event["thread_id"], "thread-1")
-        self.assertEqual(event["turn_id"], "turn-1")
-        self.assertEqual(event["question_text"], "选择范围")
-        self.assertEqual(event["option_labels"], ["最小", "完整"])
-
-    def test_question_parser_accepts_fields_before_json(self):
-        line = (
-            "thread_id=thread-2 sub_id=turn-2 cwd=/repo "
-            "ToolCall: AskUserQuestion "
-            f"{json.dumps(self.make_payload(), ensure_ascii=False)}\n"
-        )
-
-        event = codex_wrapper.parse_question_toolcall(line)
-
-        self.assertEqual(event["thread_id"], "thread-2")
-        self.assertEqual(event["turn_id"], "turn-2")
-        self.assertEqual(event["tool_name"], "AskUserQuestion")
-
-    def test_question_parser_rejects_invalid_json_and_empty_questions(self):
-        self.assertIsNone(
-            codex_wrapper.parse_question_toolcall(
-                "ToolCall: request_user_input {broken thread_id=thread-1"
-            )
-        )
-        self.assertIsNone(
-            codex_wrapper.parse_question_toolcall(
-                'ToolCall: request_user_input {"questions": []} thread_id=thread-1'
-            )
-        )
-
-
 class CodexFailureParserTest(unittest.TestCase):
+    def test_monitor_notifies_only_once_for_final_failure(self):
+        stop_event = Mock()
+        stop_event.is_set.side_effect = [False, True]
+        final_error = "thread_id=thread-1 turn_id=turn-1 Turn error: HTTP status 503"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = Path(tmpdir) / "codex-tui.log"
+            log_path.write_text(
+                'ToolCall: request_user_input {"questions": [{"question": "选择范围"}]}\n'
+                "WARN stream disconnected - retrying sampling request (1/5 in 200ms)...\n"
+                f"{final_error}\n{final_error}\n",
+                encoding="utf-8",
+            )
+            with patch.object(codex_wrapper, "start_background_notification", return_value=(True, "")) as starter:
+                codex_wrapper.monitor_log(stop_event, log_path, Path("/tmp/notify.py"))
+
+        starter.assert_called_once()
+        payload = starter.call_args.args[0]
+        self.assertEqual(payload["type"], "upstream-response-failed")
+        self.assertEqual(payload["thread_id"], "thread-1")
+
     def test_intermediate_retry_is_not_a_final_failure(self):
         self.assertIsNone(
             codex_wrapper.parse_upstream_failure(
@@ -246,7 +209,7 @@ class CodexWrapperRuntimeTest(unittest.TestCase):
             return_value=(True, ""),
         ) as starter:
             result = codex_wrapper.send_notification(
-                "question-required",
+                "upstream-response-failed",
                 {"thread_id": "thread-1"},
                 Path("/tmp/notify.py"),
             )
@@ -254,9 +217,8 @@ class CodexWrapperRuntimeTest(unittest.TestCase):
         self.assertTrue(result)
         payload = starter.call_args.args[0]
         self.assertEqual(payload["source"], "codex-wrapper")
-        self.assertEqual(payload["type"], "question-required")
+        self.assertEqual(payload["type"], "upstream-response-failed")
         self.assertEqual(payload["thread_id"], "thread-1")
-
 
     def test_monitor_starts_after_codex_process_is_spawned(self):
         order = []

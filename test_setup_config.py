@@ -3,6 +3,8 @@ import os
 import stat
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 
 import setup_config
@@ -20,7 +22,7 @@ class UninstallArgs:
 
 
 class SetupConfigTest(unittest.TestCase):
-    def make_fixture(self):
+    def make_fixture(self, version="0.172.0"):
         temp = tempfile.TemporaryDirectory()
         root = Path(temp.name)
         repo = root / "repo"
@@ -31,7 +33,7 @@ class SetupConfigTest(unittest.TestCase):
         for name in ("setup.sh", "notify.py", "codex-hook.py", "codex-wrapper.py"):
             (repo / name).write_text("#!/bin/sh\n", encoding="utf-8")
         codex = bin_dir / "codex"
-        codex.write_text("#!/bin/sh\nprintf 'codex 0.145.0\\n'\n", encoding="utf-8")
+        codex.write_text(f"#!/bin/sh\nprintf 'codex {version}\\n'\n", encoding="utf-8")
         codex.chmod(0o755)
         (repo / ".env").write_text("# keep\nNOTIFY_CHANNELS=wecom\nWECOM_WEBHOOK_URL=https://example.invalid/hook\nUNKNOWN=value\n", encoding="utf-8")
         env = {"HOME": str(home), "PATH": str(bin_dir), "CODEX_HOME": str(home / "codex"), "XDG_STATE_HOME": str(home / "state")}
@@ -62,10 +64,42 @@ class SetupConfigTest(unittest.TestCase):
         edited = setup_config.edit_config_toml(original, Path("/repo/notify.py"), Path("/home/.codex/log"))
         self.assertIn('model = "gpt"', edited)
         self.assertEqual(edited, setup_config.edit_config_toml(edited, Path("/repo/notify.py"), Path("/home/.codex/log")))
-        hooks = setup_config.merge_hooks('{"hooks":{"UserPromptSubmit":[{"hooks":[]}]}}', Path("/repo/codex-hook.py"))
+        unrelated = {"matcher": "Bash", "hooks": [{"type": "command", "command": "check-shell"}]}
+        original_hooks = json.dumps({"hooks": {"PreToolUse": [unrelated], "UserPromptSubmit": [{"hooks": []}]}})
+        hooks = setup_config.merge_hooks(original_hooks, Path("/repo/codex-hook.py"))
         data = json.loads(hooks)
         self.assertIn("UserPromptSubmit", data["hooks"])
+        self.assertEqual(data["hooks"]["PreToolUse"][0], unrelated)
+        question_group = data["hooks"]["PreToolUse"][1]
+        self.assertEqual(question_group["matcher"], "^(request_user_input|AskUserQuestion)$")
+        self.assertEqual(question_group["hooks"][0]["command"], "python3 /repo/codex-hook.py")
+        self.assertNotIn("async", question_group["hooks"][0])
         self.assertEqual(hooks, setup_config.merge_hooks(hooks, Path("/repo/codex-hook.py")))
+
+    def test_older_codex_is_rejected_before_install_writes(self):
+        temp, repo, env = self.make_fixture("0.171.0")
+        self.addCleanup(temp.cleanup)
+        paths = setup_config.resolve_paths(repo, env)
+        stderr = StringIO()
+        with redirect_stderr(stderr):
+            self.assertEqual(setup_config.install(paths, Args(), env), 1)
+
+        self.assertIn("低于 0.172.0", stderr.getvalue())
+        self.assertFalse(paths.hooks.exists())
+        self.assertFalse(paths.state_file.exists())
+
+    def test_hook_merge_adds_question_to_old_approval_only_install(self):
+        approval = {"hooks": [{"type": "command", "command": "python3 /repo/codex-hook.py", "timeout": 5}]}
+        original = json.dumps({"hooks": {"PermissionRequest": [approval]}})
+        merged = setup_config.merge_hooks(original, Path("/repo/codex-hook.py"))
+        self.assertEqual(json.loads(merged)["hooks"]["PermissionRequest"], [approval])
+        self.assertEqual(len(json.loads(merged)["hooks"]["PreToolUse"]), 1)
+
+        migrated = setup_config.merge_hooks(merged, Path("/new repo/codex-hook.py"), Path("/repo/codex-hook.py"))
+        for event in ("PermissionRequest", "PreToolUse"):
+            groups = json.loads(migrated)["hooks"][event]
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0]["hooks"][0]["command"], "python3 '/new repo/codex-hook.py'")
 
     def test_new_toml_keys_are_inserted_before_first_table(self):
         edited = setup_config.edit_config_toml(

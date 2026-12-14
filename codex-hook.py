@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""把 Codex PermissionRequest hook 转换为异步通知事件。"""
+"""把 Codex 审批和提问 hook 转换为后台通知事件。"""
 
 import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from notify import get_notify_script
 from notify import start_background_notification
 from notify import truncate_text
 
 
 HOOK_PATH = Path(__file__).resolve()
+QUESTION_TOOLS = ("request_user_input", "AskUserQuestion")
 
 
 def summarize_tool_input(tool_name: str, tool_input) -> tuple[str, str]:
@@ -52,6 +54,45 @@ def parse_permission_request(data: dict) -> dict | None:
     }
 
 
+def parse_question_request(data: dict) -> dict | None:
+    if not isinstance(data, dict) or data.get("hook_event_name") != "PreToolUse":
+        return None
+    tool_name = data.get("tool_name")
+    tool_input = data.get("tool_input")
+    if tool_name not in QUESTION_TOOLS or not isinstance(tool_input, dict):
+        return None
+
+    questions = tool_input.get("questions")
+    if not isinstance(questions, list) or not questions or not isinstance(questions[0], dict):
+        return None
+    first_question = questions[0]
+    question_text = first_question.get("question")
+    if not isinstance(question_text, str) or not question_text.strip():
+        return None
+
+    option_labels = []
+    options = first_question.get("options")
+    if isinstance(options, list):
+        for option in options:
+            label = option.get("label") if isinstance(option, dict) else None
+            if isinstance(label, str) and label.strip():
+                option_labels.append(label.strip())
+
+    return {
+        "source": "codex-hook",
+        "type": "question-required",
+        "thread_id": data.get("session_id") or "N/A",
+        "turn_id": data.get("turn_id") or "N/A",
+        "cwd": data.get("cwd") or "N/A",
+        "tool_name": tool_name,
+        "question_count": len(questions),
+        "question_header": first_question.get("header") or "(无)",
+        "question_id": first_question.get("id") or "N/A",
+        "question_text": question_text.strip(),
+        "option_labels": option_labels,
+    }
+
+
 def main(stdin=None, notification_starter=start_background_notification) -> int:
     input_stream = sys.stdin if stdin is None else stdin
     try:
@@ -61,11 +102,16 @@ def main(stdin=None, notification_starter=start_background_notification) -> int:
         print("codex-hook: invalid JSON input", file=sys.stderr)
         return 0
 
-    event = parse_permission_request(data)
-    if event is None:
-        return 0
+    event = parse_question_request(data)
+    if event is not None:
+        notify_script = get_notify_script()
+    else:
+        event = parse_permission_request(data)
+        if event is None:
+            return 0
+        notify_script = HOOK_PATH.with_name("notify.py")
 
-    ok, error = notification_starter(event, HOOK_PATH.with_name("notify.py"))
+    ok, error = notification_starter(event, notify_script)
     if not ok:
         print(f"codex-hook: notify launch failed: {error}", file=sys.stderr)
     return 0

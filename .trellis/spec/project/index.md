@@ -11,7 +11,7 @@
 | [代码风格](./code-style.md) | Python 命名、结构、错误处理和测试风格 |
 | [部署方式](./deployment.md) | 本地脚本部署、通知配置和 Codex wrapper 接入 |
 | [重要约定](./important-conventions.md) | 配置优先级、事件协议、渠道扩展和兼容性约束 |
-| [Codex 通知集成协议](./codex-notification-integration.md) | 原生 notify、PermissionRequest hook、wrapper 日志补缺和错误矩阵 |
+| [Codex 通知集成协议](./codex-notification-integration.md) | 完成通知、审批与提问 hook、上游最终失败和错误矩阵 |
 
 ## 开发前检查
 

@@ -1,3 +1,4 @@
+import json
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
@@ -96,6 +97,23 @@ class NotifyDispatchTest(unittest.TestCase):
 
 
 class NotifyFormattingTest(unittest.TestCase):
+    def test_codex_hook_question_is_accepted_and_formatted(self):
+        event = {
+            "source": "codex-hook",
+            "type": "question-required",
+            "thread_id": "thread-1",
+            "question_text": "选择范围",
+            "option_labels": ["最小", "完整"],
+        }
+        with patch("sys.argv", ["notify.py", json.dumps(event)]):
+            source, event_type, data = notify.parse_input()
+
+        title, content = notify.format_message(source, event_type, data)
+        self.assertIn("Codex 发起了提问", title)
+        self.assertIn("thread-1", content)
+        self.assertIn("选择范围", content)
+        self.assertIn("1. 最小\n2. 完整", content)
+
     def test_codex_completion_uses_structured_fields(self):
         title, content = notify.format_message(
             "codex",

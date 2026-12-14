@@ -9,7 +9,7 @@
 - Python 3.10+。
 - 访问企业微信、飞书、钉钉 webhook 或 SMTP 的网络能力。
 - 使用 wrapper 时需要本机已安装真实 Codex CLI，并存在 Codex TUI 日志。
-- Codex 原生 hooks 正式支持基线为 0.144.5+。
+- Codex CLI 版本要求见[通知集成协议](codex-notification-integration.md)。
 
 ## 一键配置入口
 
@@ -47,7 +47,7 @@ Linux + Bash 推荐使用 `./setup.sh install`，诊断使用 `./setup.sh check`
 | 条件 | 行为 |
 | --- | --- |
 | 缺少渠道必填字段 | 写入前返回 `1`，只输出字段名 |
-| Codex 不存在或低于 `0.144.5` | 返回 `1`，不安装或升级依赖 |
+| Codex 不存在或低于支持基线 | 返回 `1`，提示安装或升级 |
 | 非交互存在迁移/路径冲突 | 未显式 `--migrate` 或有冲突时返回 `1` |
 | 候选 TOML/JSON/Bash 校验失败 | 返回 `1`，原文件保持不变 |
 | `--dry-run` | 只输出计划，不创建状态、备份、临时文件或通知 |
@@ -55,7 +55,7 @@ Linux + Bash 推荐使用 `./setup.sh install`，诊断使用 `./setup.sh check`
 
 #### 5. Good / Base / Bad Cases
 
-- Good：临时 `HOME` 中 fake Codex 返回 `0.145.0`，连续安装保持配置和 hook 幂等。
+- Good：临时 `HOME` 中 fake Codex 返回支持版本，连续安装保持配置和 hook 幂等。
 - Base：已有完整 `.env` 直接复用，敏感字段回车保留，未知键和注释继续存在。
 - Bad：把 webhook、密码或进程环境凭据拼入命令行、状态清单或计划输出。
 
@@ -96,17 +96,15 @@ notify = ["python3", "/home/zhangjianyong/project/ai-task-notify/notify.py"]
 log_dir = "/home/zhangjianyong/.codex/log"
 ```
 
-显式 `log_dir` 会启用 `codex-tui.log`，供 wrapper 补齐提问和最终失败事件。
+显式 `log_dir` 会启用 `codex-tui.log`，供 wrapper 检测最终失败。
 
-## Codex 审批 hook
+## Codex 审批和提问 hook
 
-用户级 `~/.codex/hooks.json` 配置全局 `PermissionRequest`，命令指向项目内 `codex-hook.py`。该适配器不返回审批决定，后台启动通知后以 0 退出。非托管 hook 修改后必须由用户在 `/hooks` 中审核并信任。
-
-不要为 hook handler 配置 `async`；Codex 0.144.5 会跳过该 handler。
+用户级 `~/.codex/hooks.json` 配置全局 `PermissionRequest` 和匹配提问工具的 `PreToolUse`。两者指向 `codex-hook.py`，由适配器后台启动通知后退出。非托管 hook 修改后由用户在 `/hooks` 中审核并信任。升级步骤和信任状态对检查及卸载的影响见[安装说明](../../../README.md#从提问日志检测升级)。
 
 ## Codex wrapper
 
-`codex-wrapper.py` 用于捕获 Codex 原生完成通知和审批 hook 之外的结构化提问与上游最终失败：
+`codex-wrapper.py` 负责运行会话管理和上游最终失败通知。
 
 - 默认从 `PATH` 查找真实 `codex`，并跳过与 wrapper 自身解析到同一路径的候选，防止递归。
 - `CODEX_WRAPPER_REAL_CODEX` 可显式指定真实 Codex。
@@ -114,13 +112,7 @@ log_dir = "/home/zhangjianyong/.codex/log"
 - `CODEX_WRAPPER_NOTIFY_SCRIPT` 可覆盖默认同目录 `notify.py`。
 - wrapper 将所有 CLI 参数和环境传给真实 Codex，并返回其退出码。
 
-当前机器使用独立 shim：
-
-```bash
-/home/zhangjianyong/.local/codex-wrapper-bin/codex
-```
-
-该符号链接指向项目内 `codex-wrapper.py`，`~/.bashrc` 会去重并强制将 shim 目录放在 PATH 前部，`~/.profile` 仅在 `~/.local/bin` 尚未存在于 PATH 时添加它，避免登录 shell 覆盖 wrapper 顺序。wrapper 会跳过解析后指向自身的候选，继续找到 `~/.local/bin/codex` 0.144.6。紧急绕过直接调用 `~/.local/bin/codex`；不使用 `/usr/local/bin/codex` 0.137.0。
+安装器创建指向项目内 `codex-wrapper.py` 的独立 shim，并在 `~/.bashrc` 将其目录放在 PATH 前部。紧急绕过时直接运行官方 Codex 安装目录里的可执行文件。
 
 ## Claude Code 与 Kimi
 

@@ -130,3 +130,53 @@
 ### Status
 
 [OK] **Completed**
+
+
+## Session 5: 将 Codex 提问通知迁到官方 PreToolUse
+<!-- trellis-session: v=3 fp=aac0ebd6ca81e1fb -->
+
+**Date**: 2026-12-01
+**Task**: 将 Codex 提问通知迁到官方 PreToolUse
+**Branch**: `main`
+
+### Summary
+
+已将同步提问通知从 wrapper 日志迁到官方 hook，支持基线升至 Codex CLI 0.172.0。每次有效工具调用提醒，保留 hook 层的兼容名称。
+Topics: [.trellis/spec/project/codex-notification-integration.md](../../spec/project/codex-notification-integration.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- 45 项标准库测试通过，真实 Codex 在隔离配置中发现两类 hook。
+
+### Next Steps
+
+- 部署时运行安装器，在 /hooks 中信任新增提问 hook 后重启旧会话。
+
+
+## Session 6: 减少 Codex 多窗口日志缺失误报
+<!-- trellis-session: v=3 fp=61b0dbaac8c008b6 -->
+
+**Date**: 2026-12-14
+**Task**: 减少 Codex 多窗口日志缺失误报
+**Branch**: `main`
+
+### Summary
+
+wrapper 在真实 Codex 成功启动后再启动日志监视，并将日志缺失宽限期设为 30 秒；同步协议并验证多窗口启动相关回归用例。
+Topics: [.trellis/spec/project/codex-notification-integration.md](../../spec/project/codex-notification-integration.md)
+
+### Main Changes
+
+- 将日志监视延后到 Codex 子进程启动后，日志缺失宽限期由 5 秒延长至 30 秒。
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- python3 -m unittest test_codex_wrapper.py（15 项通过）

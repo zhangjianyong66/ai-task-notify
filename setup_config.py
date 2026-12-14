@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -23,7 +24,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-MIN_CODEX_VERSION = (0, 144, 5)
+MIN_CODEX_VERSION = (0, 172, 0)
+MIN_CODEX_VERSION_TEXT = ".".join(map(str, MIN_CODEX_VERSION))
+QUESTION_HOOK_MATCHER = "^(request_user_input|AskUserQuestion)$"
 STATE_SCHEMA = 1
 PATH_START = "# ai-task-notify: begin managed PATH"
 PATH_END = "# ai-task-notify: end managed PATH"
@@ -183,7 +186,7 @@ def discover_real_codex(env: dict | None = None, wrapper: Path | None = None) ->
         version = version_tuple(text)
         if result.returncode == 0 and version is not None and version >= MIN_CODEX_VERSION:
             return candidate, version, ""
-        errors.append(f"{candidate}: 版本无法验证或低于 0.144.5")
+        errors.append(f"{candidate}: 版本无法验证或低于 {MIN_CODEX_VERSION_TEXT}，请升级 Codex CLI")
     return None, None, "; ".join(errors) or "PATH 中未找到可用 codex"
 
 
@@ -243,26 +246,52 @@ def merge_hooks(original: str, hook_script: Path, previous_hook_script: Path | N
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise ValueError("hooks.json 的 hooks 必须是对象")
-    groups = hooks.setdefault("PermissionRequest", [])
+    command = shlex.join(["python3", str(hook_script)])
+    compatible_commands = {command, f"python3 {hook_script}"}
+    if previous_hook_script is not None:
+        compatible_commands.update({
+            f"python3 {previous_hook_script}",
+            shlex.join(["python3", str(previous_hook_script)]),
+        })
+    merge_command_hook(
+        hooks, "PermissionRequest", command, compatible_commands,
+        "Sending approval notification",
+    )
+    merge_command_hook(
+        hooks, "PreToolUse", command, compatible_commands,
+        "Sending question notification", matcher=QUESTION_HOOK_MATCHER,
+    )
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def merge_command_hook(
+    hooks: dict, event: str, command: str, compatible_commands: set[str],
+    status_message: str, matcher: str | None = None,
+) -> None:
+    groups = hooks.setdefault(event, [])
     if not isinstance(groups, list):
-        raise ValueError("PermissionRequest 必须是数组")
-    command = f"python3 {hook_script}"
+        raise ValueError(f"{event} 必须是数组")
     for group in groups:
         if not isinstance(group, dict):
+            continue
+        if matcher is not None and group.get("matcher") != matcher:
             continue
         handlers = group.get("hooks", [])
         if not isinstance(handlers, list):
             continue
         for item in handlers:
-            if not isinstance(item, dict):
-                continue
-            if item.get("command") == command:
-                return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-            if previous_hook_script and item.get("command") == f"python3 {previous_hook_script}":
+            existing_command = item.get("command") if isinstance(item, dict) else None
+            if isinstance(existing_command, str) and existing_command in compatible_commands:
                 item["command"] = command
-                return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    groups.append({"hooks": [{"type": "command", "command": command, "timeout": 5, "statusMessage": "Sending approval notification"}]})
-    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+                if matcher is not None:
+                    item.pop("async", None)
+                return
+    group = {"hooks": [{
+        "type": "command", "command": command, "timeout": 5, "statusMessage": status_message,
+    }]}
+    if matcher is not None:
+        group["matcher"] = matcher
+    groups.append(group)
 
 
 def managed_path_block(original: str, shim_dir: Path) -> tuple[str, bool]:

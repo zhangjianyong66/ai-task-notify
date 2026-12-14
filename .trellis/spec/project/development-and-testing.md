@@ -40,5 +40,5 @@ python3 codex-wrapper.py --version
 
 - `python3 codex-wrapper.py --version` 会启动真实 Codex 的版本命令，但不应发送通知。
 - 直接运行 `notify.py` 且使用真实 `.env` 可能发送 webhook 或邮件；除非明确进行集成验证，否则不要把它作为常规检查命令。
-- 改动日志解析时，优先为 `parse_question_toolcall`、`parse_upstream_failure` 增加纯字符串测试，不读取真实用户日志。
-- 改动审批 hook 时，使用 `test_codex_hook.py` 的注入式启动器验证退出码、stderr 和无 stdout 行为，不制造真实审批或通知。
+- 改动最终失败日志解析时，用字符串样本验证 `parse_upstream_failure`。
+- 改动审批或提问 hook 时，使用 `test_codex_hook.py` 的注入式启动器验证通知载荷、退出码、stderr 和空 stdout。
