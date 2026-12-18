@@ -11,6 +11,17 @@ from unittest.mock import Mock, patch
 import notify
 
 
+# Codex TUI 0.179.0 新会话自动命名的实际输入格式。
+TITLE_PROMPT = (
+    "Generate a concise, single-line task title of at most 36 characters and under five "
+    "words where possible. Start with an imperative verb. Capitalize only the first word "
+    "unless the user's language, proper nouns, acronyms, or code terms require otherwise. "
+    "Preserve ticket references exactly. Write in the user's language. Do not use quotes, "
+    "markdown, or trailing punctuation. Do not answer the request.\n\nUser prompt:\n"
+    "Test a notification"
+)
+
+
 class NotifyChannelConfigTest(unittest.TestCase):
     def setUp(self):
         env = patch.dict(os.environ, {}, clear=True)
@@ -58,6 +69,34 @@ class NotifyDispatchTest(unittest.TestCase):
     def tearDown(self):
         notify.CHANNEL_HANDLERS.clear()
         notify.CHANNEL_HANDLERS.update(self.original_handlers)
+
+    def test_codex_automatic_title_skips_dispatch(self):
+        for field, prompt in (
+            ("input-messages", TITLE_PROMPT),
+            ("input_messages", TITLE_PROMPT.replace("36", "50").replace("Test a notification", "测试通知")),
+        ):
+            data = {"type": "agent-turn-complete", field: [prompt],
+                    "last-assistant-message": '{"title":"Test title"}'}
+            with self.subTest(field=field), patch("sys.argv", ["notify.py", json.dumps(data)]), \
+                 patch.object(notify, "load_env", return_value={"NOTIFY_CHANNELS": "sound,feishu"}), \
+                 patch.object(notify, "format_message", return_value=("", "")) as format_message, \
+                 patch.object(notify, "send_notification") as send:
+                self.assertEqual(notify.main(), 0)
+                format_message.assert_not_called()
+                send.assert_not_called()
+                self.assertFalse(self.log.exists())
+
+    def test_codex_keeps_other_completions(self):
+        for messages in (
+            ["请给文章起个标题"], ["给当前会话命名"], ["请解释这个模板\n" + TITLE_PROMPT],
+            [TITLE_PROMPT.replace("User prompt:", "Recent conversation messages:")],
+            [TITLE_PROMPT.replace("Start with", "Begin with")], [TITLE_PROMPT, "继续"],
+            [], None, TITLE_PROMPT, [None], [{}],
+        ):
+            data = {"type": "agent-turn-complete", "input-messages": messages,
+                    "last-assistant-message": '{"title":"Test title"}'}
+            with self.subTest(messages=messages), patch("sys.argv", ["notify.py", json.dumps(data)]):
+                self.assertEqual(notify.parse_input(), ("codex", "agent-turn-complete", data))
 
     def test_notification_id_groups_channels_and_changes_for_next_event(self):
         with patch.dict(notify.CHANNEL_HANDLERS, {"feishu": Mock(return_value=True),

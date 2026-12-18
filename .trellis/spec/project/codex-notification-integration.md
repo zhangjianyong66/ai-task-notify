@@ -48,6 +48,7 @@
 
 边界约定：
 
+- 2026-12-18 已在 Codex TUI 0.179.0 验证新会话自动命名也会触发 `agent-turn-complete`。`notify.py` 仅在 Codex 完成事件的 `input-messages`（兼容 `input_messages`）只有一条文本且以[官方自动命名指令](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/tui/src/app/thread_title.rs#L428-L481)及其 `User prompt:` 分隔符开头时静默退出，不投递、不写投递日志。指令只允许标题长度数字变化，未知模板、手动重命名建议和普通任务照常处理。
 - `codex-hook.py` 不返回审批决定、不输出 stdout，并始终以 0 退出；原有审批提示由 Codex 继续处理。
 - `tool_input.description` 是可选字段；MCP `tool_input` 只发送参数名摘要，不发送完整参数值。
 - `notify.py` 仍可接收旧 wrapper 已启动的 `question-required` 通知进程提供的载荷。

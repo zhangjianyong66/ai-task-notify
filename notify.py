@@ -648,6 +648,26 @@ def format_message(source: str, event_type: str, data: dict) -> tuple:
     return title, content
 
 
+# Codex TUI 0.179.0 的 thread_title_prompt。仅允许字符数上限变化。
+CODEX_TITLE_PREFIX = re.compile(
+    r"Generate a concise, single-line task title of at most [0-9]+ characters and under five "
+    r"words where possible\. Start with an imperative verb\. Capitalize only the first word "
+    r"unless the user's language, proper nouns, acronyms, or code terms require otherwise\. "
+    r"Preserve ticket references exactly\. Write in the user's language\. Do not use quotes, "
+    r"markdown, or trailing punctuation\. Do not answer the request\.\n\nUser prompt:\n"
+)
+
+
+def is_codex_title_generation(data: dict) -> bool:
+    messages = data.get("input-messages", data.get("input_messages"))
+    return (
+        isinstance(messages, list)
+        and len(messages) == 1
+        and isinstance(messages[0], str)
+        and CODEX_TITLE_PREFIX.match(messages[0]) is not None
+    )
+
+
 def parse_input() -> tuple:
     """
     解析输入，返回 (source, event_type, data)
@@ -667,7 +687,9 @@ def parse_input() -> tuple:
             event_type = data.get("type", "")
 
             # Codex 只处理已知事件
-            if source == "codex" and event_type != "agent-turn-complete":
+            if source == "codex" and (
+                event_type != "agent-turn-complete" or is_codex_title_generation(data)
+            ):
                 return source, event_type, None
             if source == "codex-hook" and event_type not in {"approval-required", "question-required"}:
                 return source, event_type, None

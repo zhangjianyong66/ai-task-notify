@@ -226,3 +226,20 @@ Topics: [.trellis/spec/project/codex-notification-integration.md](../../spec/pro
 ### Testing
 
 - 独立会话 102 项测试通过，GNOME 已显示托盘，登录启动项通过 desktop-file-validate。
+
+
+## Session 9: 过滤 Codex 新会话自动命名通知
+<!-- trellis-session: v=3 fp=67668e8f2cd13dd2 -->
+
+**Date**: 2026-12-18
+**Task**: 过滤 Codex 新会话自动命名通知
+**Branch**: `main`
+
+### Summary
+
+用 Codex TUI 0.179.0 和本地模拟服务复现两次完成事件，验证修复后只有正式回复进入投递。
+Topics: [.trellis/spec/project/codex-notification-integration.md](../../spec/project/codex-notification-integration.md)
+
+### Git Commits
+
+(No associated commits)
