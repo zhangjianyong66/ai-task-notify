@@ -1,5 +1,7 @@
 # Codex CLI 官方 hooks 和通知的覆盖范围
 
+2026-12-18 补充核对了本机 0.178.0。[异步提问 handler](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/tools/handlers/request_user_input_async.rs) 使用 `title` 和字符串选项。[函数工具 hook](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/core/src/tools/registry.rs) 在执行前提供参数。实测该版本的最终错误可仅出现在 SQLite 日志，项目已按[现行集成协议](../spec/project/codex-notification-integration.md)兼容两种来源。以下为旧版调研。
+
 截至 2026-12-01，GitHub 最新稳定版、npm `latest` 与本机 `codex --version` 均为 **0.172.0**。最新可见预发布为 **0.174.0-alpha.14**。本机的 `~/.local/bin/codex` 是会调用项目 wrapper 的启动脚本。下文以稳定版源码、官方测试和当前文档为依据，并用预发布标签复核相关接口。 [稳定版发布说明](https://github.com/openai/codex/releases/tag/rust-v0.172.0) · [npm latest](https://registry.npmjs.org/@openai%2fcodex/latest) · [预发布说明](https://github.com/openai/codex/releases/tag/rust-v0.174.0-alpha.14)
 
 ## 覆盖情况

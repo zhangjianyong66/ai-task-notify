@@ -1,5 +1,7 @@
 import importlib.util
 import os
+import sqlite3
+import time
 import stat
 import tempfile
 import unittest
@@ -77,56 +79,63 @@ class CodexWrapperConfigTest(unittest.TestCase):
 
 class CodexLogMonitorTest(unittest.TestCase):
     def test_missing_log_warning_waits_for_grace_period_and_emits_once(self):
-        stop_event = Mock()
-        stop_event.is_set.side_effect = [False, False, False, True]
-        stderr = StringIO()
-        with tempfile.TemporaryDirectory() as tmpdir:
-            log_path = Path(tmpdir) / "codex-tui.log"
-            with patch.object(codex_wrapper.time, "monotonic", side_effect=[0.0, 10.0, 30.1, 31.0]):
-                with redirect_stderr(stderr):
-                    codex_wrapper.monitor_log(stop_event, log_path, Path("/tmp/notify.py"))
-
-        self.assertEqual(stderr.getvalue().count("log file not found"), 1)
+        with tempfile.TemporaryDirectory() as tmpdir, redirect_stderr(StringIO()) as stderr:
+            with patch.object(codex_wrapper.time, "time", return_value=10):
+                logs = codex_wrapper.FailureLogs(Path(tmpdir) / "codex-tui.log")
+            with patch.object(codex_wrapper.time, "time", return_value=39):
+                logs.read()
+                self.assertFalse(stderr.getvalue())
+            logs.read()
+            logs.read()
+            self.assertEqual(stderr.getvalue().count("log file not found"), 1)
 
     def test_log_created_before_grace_period_prevents_missing_warning(self):
-        stop_event = Mock()
-        stop_event.is_set.side_effect = [False, False, True]
-        stderr = StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir, redirect_stderr(StringIO()) as stderr:
+            logs = codex_wrapper.FailureLogs(Path(tmpdir) / "codex-tui.log")
+            logs.path.touch()
+            logs.started -= 31
+            logs.read()
+            self.assertFalse(stderr.getvalue())
+
+    def test_old_errors_skipped_rotation_and_final_partial_line_flushed(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            log_path = Path(tmpdir) / "codex-tui.log"
+            path = Path(tmpdir) / "codex-tui.log"
+            path.write_text("Turn error: HTTP 401\n")
+            logs = codex_wrapper.FailureLogs(path)
+            self.assertEqual(logs.read(), [])
+            path.rename(path.with_suffix(".old"))
+            path.write_text("Turn error: HTTP 503\nTurn error: HTTP 429")
+            self.assertEqual([e["http_status"] for e in logs.read()], [503])
+            self.assertEqual([e["http_status"] for e in logs.read(final=True)], [429])
 
-            def create_log(_timeout):
-                log_path.write_text("", encoding="utf-8")
-
-            stop_event.wait.side_effect = create_log
-            with patch.object(codex_wrapper.time, "monotonic", side_effect=[0.0, 29.9]):
-                with redirect_stderr(stderr):
-                    codex_wrapper.monitor_log(stop_event, log_path, Path("/tmp/notify.py"))
-
-        self.assertNotIn("log file not found", stderr.getvalue())
+    def test_sqlite_and_text_multiple_monitors_only_notify_once_per_turn(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.dict(os.environ, {"XDG_STATE_HOME": tmpdir}):
+            path = Path(tmpdir) / "codex-tui.log"
+            db = sqlite3.connect(path.with_name("logs_2.sqlite"))
+            self.addCleanup(db.close)
+            db.execute("CREATE TABLE logs(id INTEGER PRIMARY KEY,ts,thread_id,target,feedback_log_body)")
+            def insert(turn, target="codex_core::session::turn"):
+                body = f'turn{{thread.id=abc turn.id="{turn}"}}: Turn error: unexpected status 403 Forbidden'
+                db.execute("INSERT INTO logs VALUES(NULL,?,?,?,?)", (int(time.time()), "abc", target, body))
+                db.commit()
+            insert("old")
+            monitors = [codex_wrapper.FailureLogs(path) for _ in range(2)]
+            insert("one")
+            insert("two")
+            insert("tool", "codex_core::tools::parallel")
+            path.write_text("thread_id=abc turn_id=one Turn error: HTTP 403\n"
+                            "ToolCall: shell Turn error: HTTP 500\n"
+                            "stream disconnected - retrying...\n")
+            stop = Mock()
+            stop.is_set.return_value = True
+            with patch.object(codex_wrapper, "start_background_notification", return_value=(True, "")) as start:
+                for logs in monitors:
+                    codex_wrapper.monitor_log(stop, logs, Path("/tmp/notify.py"))
+                self.assertEqual([c.args[0]["turn_id"] for c in start.call_args_list], ["one", "two"])
+                self.assertEqual(start.call_args.args[0]["http_status"], 403)
 
 
 class CodexFailureParserTest(unittest.TestCase):
-    def test_monitor_notifies_only_once_for_final_failure(self):
-        stop_event = Mock()
-        stop_event.is_set.side_effect = [False, True]
-        final_error = "thread_id=thread-1 turn_id=turn-1 Turn error: HTTP status 503"
-        with tempfile.TemporaryDirectory() as tmpdir:
-            log_path = Path(tmpdir) / "codex-tui.log"
-            log_path.write_text(
-                'ToolCall: request_user_input {"questions": [{"question": "选择范围"}]}\n'
-                "WARN stream disconnected - retrying sampling request (1/5 in 200ms)...\n"
-                f"{final_error}\n{final_error}\n",
-                encoding="utf-8",
-            )
-            with patch.object(codex_wrapper, "start_background_notification", return_value=(True, "")) as starter:
-                codex_wrapper.monitor_log(stop_event, log_path, Path("/tmp/notify.py"))
-
-        starter.assert_called_once()
-        payload = starter.call_args.args[0]
-        self.assertEqual(payload["type"], "upstream-response-failed")
-        self.assertEqual(payload["thread_id"], "thread-1")
-
     def test_intermediate_retry_is_not_a_final_failure(self):
         self.assertIsNone(
             codex_wrapper.parse_upstream_failure(
@@ -147,6 +156,12 @@ class CodexFailureParserTest(unittest.TestCase):
         self.assertEqual(event["http_status"], 429)
         self.assertEqual(event["thread_id"], "thread-1")
         self.assertNotIn("abcdefghijklmnopqrstuvwxyz123456", event["summary"])
+
+    def test_response_body_and_headers_are_excluded(self):
+        for tail in (' {"error":"private"}', " body: private", "\nheaders: private"):
+            event = codex_wrapper.parse_upstream_failure("Turn error: unexpected status 503" + tail)
+            self.assertNotIn("private", event["summary"])
+            self.assertEqual(event["http_status"], 503)
 
     def test_failure_categories_cover_supported_classes(self):
         cases = {
@@ -244,7 +259,7 @@ class CodexWrapperRuntimeTest(unittest.TestCase):
         self.assertEqual(order, ["codex", "monitor"])
 
     def test_failed_codex_spawn_does_not_start_monitor(self):
-        with patch.object(codex_wrapper, "find_real_codex", return_value=Path("/usr/bin/codex")):
+        with patch.object(codex_wrapper, "find_real_codex", return_value=Path("/usr/bin/codex")), patch.object(codex_wrapper, "FailureLogs"):
             with patch.object(codex_wrapper.subprocess, "Popen", side_effect=OSError("spawn failed")):
                 with patch.object(codex_wrapper.threading, "Thread") as thread:
                     with patch.object(codex_wrapper.sys, "argv", ["codex-wrapper.py"]):

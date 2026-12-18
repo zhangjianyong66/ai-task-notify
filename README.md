@@ -1,11 +1,11 @@
 # ai-task-notify
 
-为 Claude Code、Kimi CLI 和 Codex CLI 发送任务完成、审批等待、用户提问及上游失败通知。通知渠道支持企业微信、飞书、钉钉和邮件，全部使用 Python 标准库实现。
+为 Claude Code、Kimi CLI 和 Codex CLI 发送任务完成、审批等待、用户提问及上游失败通知。支持 Linux 本机提示音、企业微信、飞书、钉钉和邮件。可同时播放声音并投递到多个远程渠道。
 
 ## 环境要求
 
 - Python 3.10+
-- 已配置的群机器人 Webhook 或 SMTP 账号
+- 按需准备群机器人 Webhook、SMTP 账号或 Linux 系统音效和播放器（`pw-play` 或 `paplay`）
 - Codex CLI 0.172.0+
 
 ## Codex 一键配置
@@ -37,24 +37,24 @@ Linux + Bash 用户推荐从仓库根目录运行统一入口：
 
 安装状态位于 `${XDG_STATE_HOME:-$HOME/.local/state}/ai-task-notify/install-state.json`。安装完成表示自动配置成功；新增 hook 仍需用户进入 Codex `/hooks` 页面审核并信任，这属于安装后的人工安全步骤，不影响安装成功码。
 
-### 从提问日志检测升级
+### 从旧版本升级
 
-确认 Codex CLI 已达到 `0.172.0`，运行 `./setup.sh install`，在 Codex 的 `/hooks` 中信任新增的 `PreToolUse`，再重启旧 wrapper 启动的会话。新版 wrapper 启动后，提问通知需等新 hook 获信任才生效。信任操作会写入 `config.toml`。如果该文件的内容因此与安装记录不同，`check` 会报告安装状态差异，卸载会保留该文件并返回非零。
+确认 Codex CLI 已达到 `0.172.0`，运行 `./setup.sh install`，在 Codex 的 `/hooks` 中信任新增或变更的 `PreToolUse`，再从新 Bash 终端启动 Codex。新版 wrapper 启动后，提问通知需等新 hook 获信任才生效。信任操作会写入 `config.toml`。如果该文件的内容因此与安装记录不同，`check` 会报告安装状态差异，卸载会保留该文件并返回非零。
 
 以下手工配置章节保留用于排障和理解接入结构。
 
 ## 配置通知渠道
 
-复制配置模板：
+首次配置时复制模板。已有 `.env` 请直接编辑，保留原有凭据。
 
 ```bash
 cp .env.example .env
 ```
 
-编辑 `.env`，在 `NOTIFY_CHANNELS` 中按发送顺序填写渠道：
+编辑 `.env`，在 `NOTIFY_CHANNELS` 中填写一个或多个渠道（`sound`、`wecom`、`feishu`、`dingtalk`、`email`）。同时启用提示音和飞书的示例如下。
 
 ```dotenv
-NOTIFY_CHANNELS=wecom,feishu,dingtalk,email
+NOTIFY_CHANNELS=sound,feishu
 ```
 
 仅填写启用渠道所需的字段。`.env` 包含敏感信息，已经由 `.gitignore` 忽略，不应提交到 Git。
@@ -79,7 +79,7 @@ notify = ["python3", "/absolute/path/to/ai-task-notify/notify.py"]
 log_dir = "/home/your-user/.codex/log"
 ```
 
-显式设置 `log_dir` 才会生成 wrapper 使用的明文 `codex-tui.log`。完成通知不要再配置 `Stop` hook，否则可能重复发送。
+wrapper 同时监视该目录下的 `logs_2.sqlite` 和 `codex-tui.log`。完成通知不要再配置 `Stop` hook，否则可能重复发送。
 
 ### 2. 配置审批与提问通知
 
@@ -102,7 +102,7 @@ log_dir = "/home/your-user/.codex/log"
     ],
     "PreToolUse": [
       {
-        "matcher": "^(request_user_input|AskUserQuestion)$",
+        "matcher": "^(request_user_input|request_user_input_async|AskUserQuestion)$",
         "hooks": [
           {
             "type": "command",
@@ -117,7 +117,7 @@ log_dir = "/home/your-user/.codex/log"
 }
 ```
 
-`PermissionRequest` 省略 `matcher` 可覆盖所有受支持的审批工具。`PreToolUse` 匹配官方工具 `request_user_input`，也接受客户端通过 hook 提供的兼容名称 `AskUserQuestion`。异步提问工具 `request_user_input_async` 不触发该通知。两个 hook 均使用同步 handler，由 `codex-hook.py` 启动独立通知进程后立即退出。
+`PermissionRequest` 省略 `matcher` 可覆盖所有受支持的审批工具。`PreToolUse` 匹配官方工具 `request_user_input`，也接受客户端通过 hook 提供的兼容名称 `AskUserQuestion`。异步提问 `request_user_input_async` 同样触发通知。两个 hook 均使用同步 handler，由 `codex-hook.py` 启动独立通知进程后立即退出。
 
 非托管 hook 新增或修改后，必须进入 Codex CLI 的 `/hooks` 页面审核并信任，未信任时 Codex 会跳过它。
 
@@ -133,7 +133,7 @@ ln -s /absolute/path/to/ai-task-notify/codex-wrapper.py ~/.local/codex-wrapper-b
 chmod +x /absolute/path/to/ai-task-notify/codex-wrapper.py
 ```
 
-在 Bash 启动配置中把 shim 目录放在 `~/.local/bin` 前面：
+在 Bash 启动配置末尾（NVM 初始化之后）把 shim 目录放在 PATH 首位。
 
 ```bash
 export PATH="$HOME/.local/codex-wrapper-bin:$PATH"
@@ -151,7 +151,7 @@ codex --version
 wrapper 支持以下覆盖项：
 
 - `CODEX_WRAPPER_REAL_CODEX`：显式指定真实 Codex
-- `CODEX_WRAPPER_LOG_PATH`：覆盖 `codex-tui.log` 路径
+- `CODEX_WRAPPER_LOG_PATH`：覆盖文本日志路径，同时从该目录读取 SQLite 日志
 - `CODEX_WRAPPER_NOTIFY_SCRIPT`：覆盖提问和上游最终失败的通知脚本路径
 
 ### 管理运行会话
@@ -205,10 +205,18 @@ python3 codex-wrapper.py --version
 
 ## 安全与故障处理
 
+在新 Bash 中运行 `./setup.sh check` 检查实际入口、hook 配置、日志来源及已启用的声音依赖。检查不会发消息或播放声音。投递失败时查看最近的渠道结果。
+
+```bash
+tail -n 20 "${XDG_STATE_HOME:-$HOME/.local/state}/ai-task-notify/delivery.jsonl"
+```
+
+详细的[事件、音效及重试规则](.trellis/spec/project/codex-notification-integration.md)包含日志字段和兼容条件。
+
 - 上游失败通知会移除 URL 查询参数并遮盖 Authorization、Bearer Token、API key、密码和疑似长密钥。
 - hook 和 wrapper 不发送完整请求头、响应体、模型上下文或完整工具参数。
 - 通知进程后台启动，网络或 SMTP 超时不会阻断 Codex，也不会改变真实 Codex 的退出码。
-- wrapper 通过 Codex TUI 的 `Turn error:` 日志标记检测最终失败。识别到标记但无法解析时，会向 stderr 输出一次诊断并继续运行 Codex。
+- wrapper 通过两个日志来源的 `Turn error:` 标记检测最终失败，多个窗口按线程和轮次去重。识别到标记但无法解析时，会向 stderr 输出一次诊断并继续运行 Codex。
 - 没有持久队列，机器立即关闭时可能丢失尚未完成的通知。
 
 ## 回滚

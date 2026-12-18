@@ -5,6 +5,8 @@ upstream response failures.
 """
 
 from collections import OrderedDict
+import hashlib
+import sqlite3
 import json
 import os
 import re
@@ -15,7 +17,7 @@ import time
 import signal
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -36,7 +38,6 @@ from notify import start_background_notification
 REAL_CODEX_ENV = "CODEX_WRAPPER_REAL_CODEX"
 LOG_PATH_ENV = "CODEX_WRAPPER_LOG_PATH"
 POLL_INTERVAL_SECONDS = 0.2
-STARTUP_READ_BYTES = 64 * 1024
 LOG_MISSING_WARNING_SECONDS = 30.0
 LOG_ERROR_THROTTLE_SECONDS = 30.0
 SESSION_CLOSE_TIMEOUT_SECONDS = 3.0
@@ -297,7 +298,7 @@ def find_real_codex(
 def extract_log_field(line: str, field: str, default: str = "N/A") -> str:
     pattern = LOG_FIELD_PATTERNS.get(field)
     if pattern is None:
-        pattern = re.compile(rf"\b{re.escape(field)}=(?:\"([^\"]*)\"|(\S+))")
+        pattern = re.compile(rf"\b{re.escape(field)}=(?:\"([^\"]*)\"|([^\s}},]+))")
         LOG_FIELD_PATTERNS[field] = pattern
     match = pattern.search(line)
     if not match:
@@ -312,22 +313,18 @@ def extract_http_status(text: str) -> int | None:
 
 def classify_upstream_error(text: str) -> str:
     lowered = text.lower()
-    if any(keyword in lowered for keyword in (
+    if extract_http_status(text) in (401, 403) or any(keyword in lowered for keyword in (
         "unauthorized",
         "authentication",
         "invalid api key",
         "invalid_api_key",
-        "status 401",
-        "http 401",
     )):
         return "authentication"
-    if any(keyword in lowered for keyword in (
+    if extract_http_status(text) == 429 or any(keyword in lowered for keyword in (
         "rate limit",
         "rate_limit",
         "insufficient_quota",
         "quota exceeded",
-        "status 429",
-        "http 429",
     )):
         return "rate-limit"
     if any(keyword in lowered for keyword in (
@@ -365,23 +362,23 @@ def classify_upstream_error(text: str) -> str:
 def parse_upstream_failure(line: str):
     marker = "Turn error:"
     marker_index = line.find(marker)
-    if marker_index < 0:
+    if marker_index < 0 or "ToolCall:" in line[:marker_index]:
         return None
 
     raw_summary = line[marker_index + len(marker):].strip()
-    summary = sanitize_error_summary(raw_summary)
+    # Multiline diagnostics can contain response bodies and request headers.
+    public_summary = re.split(r"(?i)[\r\n{]|\b(?:body|headers|response body)\s*[:=]", raw_summary, maxsplit=1)[0]
+    summary = sanitize_error_summary(public_summary or ("上游请求失败" if raw_summary else ""))
     if not summary:
         return None
 
     lowered = raw_summary.lower()
+    context = line[:marker_index]
     return {
-        "thread_id": extract_log_field(line, "thread_id"),
-        "turn_id": extract_log_field(
-            line,
-            "turn_id",
-            extract_log_field(line, "sub_id"),
-        ),
-        "cwd": extract_log_field(line, "cwd"),
+        "thread_id": extract_log_field(context, "thread_id", extract_log_field(context, "thread.id")),
+        "turn_id": extract_log_field(context, "turn_id", extract_log_field(
+            context, "turn.id", extract_log_field(context, "sub_id"))),
+        "cwd": extract_log_field(context, "cwd"),
         "error_category": classify_upstream_error(raw_summary),
         "http_status": extract_http_status(raw_summary),
         "retry_exhausted": any(keyword in lowered for keyword in (
@@ -447,89 +444,133 @@ def send_notification(event_type: str, event: dict, notify_script: Path) -> bool
     return ok
 
 
-def monitor_log(stop_event: threading.Event, log_path: Path, notify_script: Path):
-    seen = BoundedSeen()
-    one_time_diagnostics = set()
-    throttled_diagnostics = {}
-    current_inode = None
-    position = 0
-    pending = ""
-    started_at = time.monotonic()
+class FailureLogs:
+    """Snapshot before launching Codex, then consume only appended records."""
 
-    while not stop_event.is_set():
-        try:
-            stat = log_path.stat()
-        except FileNotFoundError:
-            if time.monotonic() - started_at >= LOG_MISSING_WARNING_SECONDS:
-                emit_once(
-                    one_time_diagnostics,
-                    "missing-log",
-                    f"codex-wrapper: log file not found: {log_path}; configure Codex log_dir explicitly",
-                )
-            stop_event.wait(POLL_INTERVAL_SECONDS)
-            continue
-        except OSError as exc:
-            emit_throttled(
-                throttled_diagnostics,
-                "log-stat",
-                f"codex-wrapper: log stat failed: {exc}",
-            )
-            stop_event.wait(POLL_INTERVAL_SECONDS)
-            continue
+    def __init__(self, path):
+        self.path = path
+        self.database = path.with_name("logs_2.sqlite")
+        self.text_inode = self.db_inode = None
+        self.position = self.last_id = 0
+        self.pending = b""
+        self.started = time.time()
+        self.missing_since = self.started
+        self.diagnostics = {}
+        self.warned = set()
+        self.read(initial=True)
 
+    def read_text(self, initial, final):
+        with self.path.open("rb") as handle:
+            stat = os.fstat(handle.fileno())
+            inode = (stat.st_dev, stat.st_ino)
+            if inode != self.text_inode or stat.st_size < self.position:
+                self.text_inode = inode
+                self.position = 0
+                self.pending = b""
+            if initial:
+                self.position = stat.st_size
+                return []
+            handle.seek(self.position)
+            chunk = self.pending + handle.read()
+            self.position = handle.tell()
+        lines = chunk.split(b"\n")
+        self.pending = b"" if final else lines.pop()
+        return [(line.decode("utf-8", "replace"), None) for line in lines if b"Turn error:" in line]
+
+    def read_sqlite(self, initial, final):
+        stat = self.database.stat()
         inode = (stat.st_dev, stat.st_ino)
-        if current_inode != inode:
-            first_open = current_inode is None
-            current_inode = inode
-            pending = ""
-            position = max(0, stat.st_size - STARTUP_READ_BYTES) if first_open else 0
+        uri = self.database.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+            high = db.execute("SELECT coalesce(max(id),0) FROM logs").fetchone()[0]
+            if inode != self.db_inode or high < self.last_id:
+                self.last_id = 0
+                self.db_inode = inode
+            if initial or high == self.last_id:
+                self.last_id = high
+                return []
+            rows = db.execute("""
+                SELECT feedback_log_body, thread_id FROM logs
+                WHERE id > ? AND id <= ? AND ts >= ?
+                  AND target = 'codex_core::session::turn'
+                  AND instr(feedback_log_body, 'Turn error:') > 0
+                ORDER BY id
+            """, (self.last_id, high, int(self.started))).fetchall()
+            self.last_id = high
+            return rows
 
-        if stat.st_size < position:
-            position = 0
-            pending = ""
+    def read(self, initial=False, final=False):
+        events = []
+        available = False
+        for reader in (self.read_sqlite, self.read_text):
+            try:
+                rows = reader(initial, final)
+                available = True
+            except FileNotFoundError:
+                continue
+            except (OSError, sqlite3.Error) as exc:
+                emit_throttled(self.diagnostics, reader.__name__,
+                               f"codex-wrapper: {reader.__name__} failed: {exc}")
+                continue
+            for line, thread_id in rows:
+                event = parse_upstream_failure(line)
+                if event:
+                    if thread_id:
+                        event["thread_id"] = thread_id
+                    events.append(event)
+                elif "ToolCall:" not in line:
+                    emit_once(self.warned, "failure-parse", "codex-wrapper: unrecognized Turn error format")
+        if available:
+            self.missing_since = None
+        elif self.missing_since is None:
+            self.missing_since = time.time()
+        elif time.time() - self.missing_since >= LOG_MISSING_WARNING_SECONDS:
+            emit_once(self.warned, "missing-log",
+                      f"codex-wrapper: log file not found in {self.path.parent}; check log_dir")
+        return events
 
-        if stat.st_size == position:
-            stop_event.wait(POLL_INTERVAL_SECONDS)
-            continue
 
-        try:
-            with log_path.open("r", encoding="utf-8", errors="replace") as handle:
-                handle.seek(position)
-                chunk = handle.read()
-                position = handle.tell()
-        except OSError as exc:
-            emit_throttled(
-                throttled_diagnostics,
-                "log-read",
-                f"codex-wrapper: log read failed: {exc}",
-            )
-            stop_event.wait(POLL_INTERVAL_SECONDS)
-            continue
+def notify_failure_once(event, notify_script, seen):
+    # Two log sources and multiple wrappers can observe the same turn.
+    key = (event["thread_id"], event["turn_id"])
+    if "N/A" in key:
+        key += (event["error_category"], event["summary"], int(time.time() // 10))
+    if not seen.add(key):
+        return
+    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    path = get_session_state_path().with_name("failures.json")
+    launched = False
+    try:
+        with _session_file_lock(path):
+            try:
+                entries = json.loads(path.read_text())
+            except (FileNotFoundError, ValueError):
+                entries = []
+            if not isinstance(entries, list):
+                entries = []
+            if digest in entries:
+                return
+            launched = send_notification("upstream-response-failed", event, notify_script)
+            if launched:
+                entries.append(digest)
+                with os.fdopen(os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w") as out:
+                    json.dump(entries[-MAX_DEDUPE_ITEMS:], out)
+    except OSError:
+        if not launched:
+            launched = send_notification("upstream-response-failed", event, notify_script)
+    if not launched:
+        seen.items.pop(key, None)
 
-        pending += chunk
-        lines = pending.splitlines(keepends=True)
-        pending = ""
-        if lines and not lines[-1].endswith(("\n", "\r")):
-            pending = lines.pop()
 
-        for line in lines:
-            failure_event = parse_upstream_failure(line)
-            if failure_event:
-                dedupe_key = (
-                    "upstream-response-failed",
-                    failure_event["thread_id"],
-                    failure_event["turn_id"],
-                    failure_event["error_category"],
-                    failure_event["summary"],
-                )
-                if seen.add(dedupe_key):
-                    send_notification("upstream-response-failed", failure_event, notify_script)
-            elif "Turn error:" in line:
-                emit_once(
-                    one_time_diagnostics,
-                    "failure-parse",
-                    "codex-wrapper: recognized final turn error log but could not build a safe summary; Codex log format may have changed",
-                )
+def monitor_log(stop_event: threading.Event, logs: FailureLogs, notify_script: Path):
+    seen = BoundedSeen()
+    while True:
+        final = stop_event.is_set()
+        for event in logs.read(final=final):
+            notify_failure_once(event, notify_script, seen)
+        if final:
+            return
+        stop_event.wait(POLL_INTERVAL_SECONDS)
 
 
 def main() -> int:
@@ -547,11 +588,12 @@ def main() -> int:
     log_path = get_log_path(env)
     notify_script = get_notify_script(env)
 
+    logs = FailureLogs(log_path)
     stop_event = threading.Event()
     process = subprocess.Popen([str(real_codex_bin), *sys.argv[1:]], env=env)
     monitor = threading.Thread(
         target=monitor_log,
-        args=(stop_event, log_path, notify_script),
+        args=(stop_event, logs, notify_script),
         daemon=True,
     )
     monitor.start()
@@ -566,9 +608,8 @@ def main() -> int:
     finally:
         if session is not None:
             unregister_session(state_path, session["id"])
-
-    stop_event.set()
-    monitor.join(timeout=1)
+        stop_event.set()
+        monitor.join(timeout=1)
     return return_code
 
 

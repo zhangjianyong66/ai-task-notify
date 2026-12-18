@@ -1,4 +1,7 @@
 import json
+import os
+import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr
 from io import StringIO
@@ -22,6 +25,12 @@ class NotifyChannelConfigTest(unittest.TestCase):
 
 class NotifyDispatchTest(unittest.TestCase):
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.log = Path(temp.name) / "ai-task-notify/delivery.jsonl"
+        env = patch.dict(os.environ, {"XDG_STATE_HOME": temp.name}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
         self.original_handlers = notify.CHANNEL_HANDLERS.copy()
 
     def tearDown(self):
@@ -50,7 +59,7 @@ class NotifyDispatchTest(unittest.TestCase):
             "测试内容",
         )
 
-        self.assertEqual([call[0] for call in calls], ["feishu", "email"])
+        self.assertCountEqual([call[0] for call in calls], ["feishu", "email"])
         self.assertEqual(results, {"feishu": True, "email": True})
 
     def test_channel_exception_does_not_stop_later_channel(self):
@@ -77,7 +86,7 @@ class NotifyDispatchTest(unittest.TestCase):
                 "测试内容",
             )
 
-        self.assertEqual(calls, ["feishu", "email"])
+        self.assertCountEqual(calls, ["feishu", "email"])
         self.assertEqual(results, {"feishu": False, "email": True})
 
     def test_failed_channel_result_preserves_successful_channel(self):
@@ -94,6 +103,44 @@ class NotifyDispatchTest(unittest.TestCase):
         )
 
         self.assertEqual(results, {"feishu": True, "email": False})
+
+
+    def test_parallel_sound_and_webhook_and_private_log(self):
+        played = threading.Event()
+        def sound(*args):
+            played.set()
+            raise RuntimeError("do-not-log")
+        notify.CHANNEL_HANDLERS.update(sound=sound, feishu=lambda *args: played.wait(1))
+        result = notify.send_notification({"NOTIFY_CHANNELS": "feishu,sound,sound"},
+                                          "private", "private", "question-required")
+        self.assertEqual(result, {"feishu": True, "sound": False})
+        lines = self.log.read_text()
+        self.assertNotIn("do-not-log", lines)
+        self.assertNotIn("private", lines)
+        self.assertEqual(len(lines.splitlines()), 2)
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+
+    def test_webhook_retry_and_permanent_failure(self):
+        env = {"NOTIFY_CHANNELS": "feishu", "FEISHU_WEBHOOK_URL": "https://example.invalid"}
+        with patch.object(notify, "http_post", side_effect=[
+                (429, ""), (503, ""), (200, '{"code":0}'), (403, "sensitive")
+        ]) as post, patch.object(notify.time, "sleep") as sleep:
+            self.assertTrue(notify.send_notification(env, "test", "test")["feishu"])
+            self.assertFalse(notify.send_notification(env, "test", "test")["feishu"])
+            self.assertEqual(post.call_count, 4)
+            self.assertEqual(sleep.call_count, 2)
+        self.assertNotIn("sensitive", self.log.read_text())
+        self.assertEqual(json.loads(self.log.read_text().splitlines()[1])["reason"], "http_403")
+
+    def test_sound_fallback_and_log_limit(self):
+        with patch.object(notify, "sound_path", return_value=Path("test.oga")), \
+             patch.object(notify.shutil, "which", side_effect=lambda x: x), \
+             patch.object(notify.subprocess, "run") as run, patch.object(notify, "LOG_LIMIT", 240):
+            run.side_effect = [notify.subprocess.CompletedProcess([], code) for code in [1,0,0]]
+            for _ in range(2):
+                self.assertTrue(notify.send_notification({"NOTIFY_CHANNELS": "sound"}, "", "")["sound"])
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], ["pw-play", "paplay", "pw-play"])
+            self.assertLessEqual(self.log.stat().st_size, 240)
 
 
 class NotifyFormattingTest(unittest.TestCase):

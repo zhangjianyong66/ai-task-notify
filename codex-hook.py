@@ -12,7 +12,7 @@ from notify import truncate_text
 
 
 HOOK_PATH = Path(__file__).resolve()
-QUESTION_TOOLS = ("request_user_input", "AskUserQuestion")
+QUESTION_TOOLS = ("request_user_input", "request_user_input_async", "AskUserQuestion")
 
 
 def summarize_tool_input(tool_name: str, tool_input) -> tuple[str, str]:
@@ -66,7 +66,8 @@ def parse_question_request(data: dict) -> dict | None:
     if not isinstance(questions, list) or not questions or not isinstance(questions[0], dict):
         return None
     first_question = questions[0]
-    question_text = first_question.get("question")
+    is_async = tool_name == "request_user_input_async"
+    question_text = first_question.get("title" if is_async else "question")
     if not isinstance(question_text, str) or not question_text.strip():
         return None
 
@@ -74,9 +75,11 @@ def parse_question_request(data: dict) -> dict | None:
     options = first_question.get("options")
     if isinstance(options, list):
         for option in options:
-            label = option.get("label") if isinstance(option, dict) else None
+            label = option if is_async else (option.get("label") if isinstance(option, dict) else None)
             if isinstance(label, str) and label.strip():
-                option_labels.append(label.strip())
+                option_labels.append(truncate_text(label.strip(), 80))
+                if len(option_labels) == 6:
+                    break
 
     return {
         "source": "codex-hook",
@@ -88,7 +91,7 @@ def parse_question_request(data: dict) -> dict | None:
         "question_count": len(questions),
         "question_header": first_question.get("header") or "(无)",
         "question_id": first_question.get("id") or "N/A",
-        "question_text": question_text.strip(),
+        "question_text": truncate_text(question_text.strip(), 500),
         "option_labels": option_labels,
     }
 

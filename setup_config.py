@@ -15,6 +15,9 @@ import json
 import os
 import re
 import shlex
+import shutil
+import sqlite3
+from contextlib import closing
 import stat
 import subprocess
 import sys
@@ -26,12 +29,14 @@ from typing import Callable, Iterable
 
 MIN_CODEX_VERSION = (0, 172, 0)
 MIN_CODEX_VERSION_TEXT = ".".join(map(str, MIN_CODEX_VERSION))
-QUESTION_HOOK_MATCHER = "^(request_user_input|AskUserQuestion)$"
+QUESTION_HOOK_MATCHER = "^(request_user_input|request_user_input_async|AskUserQuestion)$"
+OLD_QUESTION_MATCHER = "^(request_user_input|AskUserQuestion)$"
 STATE_SCHEMA = 1
 PATH_START = "# ai-task-notify: begin managed PATH"
 PATH_END = "# ai-task-notify: end managed PATH"
-KNOWN_CHANNELS = ("wecom", "feishu", "dingtalk", "email")
+KNOWN_CHANNELS = ("sound", "wecom", "feishu", "dingtalk", "email")
 CHANNEL_FIELDS = {
+    "sound": (),
     "wecom": (("WECOM_WEBHOOK_URL", False),),
     "feishu": (("FEISHU_WEBHOOK_URL", False), ("FEISHU_SECRET", True)),
     "dingtalk": (("DINGTALK_WEBHOOK_URL", False), ("DINGTALK_SECRET", True)),
@@ -134,6 +139,8 @@ def enabled_channels(values: dict[str, str]) -> list[str]:
 def missing_notification_fields(values: dict[str, str]) -> list[str]:
     missing: list[str] = []
     channels = enabled_channels(values)
+    if not channels:
+        return ["NOTIFY_CHANNELS"]
     unknown = [channel for channel in channels if channel not in KNOWN_CHANNELS]
     if unknown:
         return [f"NOTIFY_CHANNELS({channel})" for channel in unknown]
@@ -257,6 +264,18 @@ def merge_hooks(original: str, hook_script: Path, previous_hook_script: Path | N
         hooks, "PermissionRequest", command, compatible_commands,
         "Sending approval notification",
     )
+    # Only move our own handler. Other handlers keep their original matcher.
+    groups = hooks.get("PreToolUse", [])
+    if isinstance(groups, list):
+        for group in groups[:]:
+            if not isinstance(group, dict) or group.get("matcher") != OLD_QUESTION_MATCHER:
+                continue
+            handlers = group.get("hooks")
+            if isinstance(handlers, list) and handlers:
+                handlers[:] = [h for h in handlers if not (
+                    isinstance(h, dict) and h.get("command") in compatible_commands)]
+                if not handlers:
+                    groups.remove(group)
     merge_command_hook(
         hooks, "PreToolUse", command, compatible_commands,
         "Sending question notification", matcher=QUESTION_HOOK_MATCHER,
@@ -295,10 +314,23 @@ def merge_command_hook(
 
 
 def managed_path_block(original: str, shim_dir: Path) -> tuple[str, bool]:
-    block = f'{PATH_START}\nexport PATH="{shim_dir}:$PATH"\n{PATH_END}\n'
+    block = f"""{PATH_START}
+_ai_notify_shim={shlex.quote(str(shim_dir))}
+IFS=: read -r -a _ai_notify_parts <<< "$PATH"
+PATH="$_ai_notify_shim"
+for _ai_notify_dir in "${{_ai_notify_parts[@]}}"; do
+    if [[ -n "$_ai_notify_dir" && "$_ai_notify_dir" != "$_ai_notify_shim" ]]; then
+        PATH+=":$_ai_notify_dir"
+    fi
+done
+export PATH
+unset _ai_notify_shim _ai_notify_parts _ai_notify_dir
+{PATH_END}
+"""
     pattern = re.compile(re.escape(PATH_START) + r"\n.*?" + re.escape(PATH_END) + r"\n?", re.S)
     if pattern.search(original):
-        return pattern.sub(block, original, count=1), True
+        base = pattern.sub("", original)
+        return base + ("" if not base or base.endswith("\n") else "\n") + block, True
     # 明确等价的外部配置保持所有权。
     equivalent = re.compile(rf"(^|\n)\s*export\s+PATH=\"?{re.escape(str(shim_dir))}:\$PATH\"?\s*(?:\n|$)")
     if equivalent.search(original):
@@ -493,7 +525,7 @@ def _interactive_env(paths: Paths, values: dict[str, str]) -> dict[str, str]:
         if reuse not in {"n", "no"}:
             return current
     default = ",".join(enabled_channels(current))
-    selected = input(f"通知渠道（逗号分隔，支持 wecom/feishu/dingtalk/email） [{default}]: ").strip() or default
+    selected = input(f"通知渠道（逗号分隔，支持 sound/wecom/feishu/dingtalk/email） [{default}]: ").strip() or default
     current["NOTIFY_CHANNELS"] = selected
     for channel in enabled_channels(current):
         if channel not in CHANNEL_FIELDS:
@@ -611,7 +643,10 @@ def install(paths: Paths, args: argparse.Namespace, env: dict | None = None) -> 
                 tx.replace_file(path, content, mode)
             snapshot = tx.snapshots.get(path, (path.exists(), path.read_bytes() if path.exists() else None, stat.S_IMODE(path.stat().st_mode) if path.exists() else mode))
             backup_rel = old.get("original_backup") if old else tx.backup_refs.get(path)
-            managed.append(_managed_entry(path, kind, snapshot, backup_rel, old))
+            entry = _managed_entry(path, kind, snapshot, backup_rel, old)
+            if old and (old.get("preserve") or old["managed_hash"] != before):
+                entry["preserve"] = True
+            managed.append(entry)
         old = old_managed.get(str(paths.shim))
         if not old:
             tx.snapshot(paths.shim)
@@ -647,6 +682,13 @@ def check(paths: Paths, env: dict | None = None) -> int:
     checks.append(("Codex", codex is not None, str(codex or error)))
     missing = missing_notification_fields(values)
     checks.append(("通知配置", not missing, "完整" if not missing else "缺少: " + ", ".join(missing)))
+    if "sound" in enabled_channels(values):
+        from notify import SOUND_FILES, sound_path
+        player = shutil.which("pw-play", path=process_env.get("PATH")) or shutil.which(
+            "paplay", path=process_env.get("PATH"))
+        sounds = all(sound_path(event) for event in SOUND_FILES)
+        checks.append(("提示音", bool(player and sounds),
+                       f"{player or '未找到播放器'}，音效文件{'完整' if sounds else '缺失'}"))
     checks.append((".env 权限", not paths.env_file.exists() or stat.S_IMODE(paths.env_file.stat().st_mode) == 0o600, str(paths.env_file)))
     try:
         config_original = paths.config.read_text(encoding="utf-8")
@@ -663,6 +705,22 @@ def check(paths: Paths, env: dict | None = None) -> int:
         hooks_ok = False
     checks.append(("hooks.json", hooks_ok, str(paths.hooks)))
     checks.append(("wrapper shim", paths.shim.is_symlink() and paths.shim.resolve() == (paths.repo / "codex-wrapper.py").resolve(), str(paths.shim)))
+    active = shutil.which("codex", path=process_env.get("PATH", ""))
+    checks.append(("当前 PATH 入口", bool(active and Path(active).resolve() == (paths.repo / "codex-wrapper.py").resolve()),
+                   str(active or "未找到 codex")))
+    log = Path(process_env.get("CODEX_WRAPPER_LOG_PATH") or paths.codex_home / "log/codex-tui.log").expanduser()
+    database = log.with_name("logs_2.sqlite")
+    sources = []
+    if log.is_file() and os.access(log, os.R_OK):
+        sources.append(log.name)
+    if database.is_file():
+        try:
+            with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+                db.execute("SELECT id, ts, thread_id, target, feedback_log_body FROM logs LIMIT 0")
+            sources.append(database.name)
+        except sqlite3.Error:
+            checks.append(("SQLite 日志", False, "不可读或结构不兼容"))
+    checks.append(("上游日志", bool(sources), ", ".join(sources) or f"未找到可读日志 {log.parent}"))
     state = read_state(paths)
     state_ok = state is not None and Path(state.get("repo_path", "")).resolve() == paths.repo
     if state_ok:
@@ -671,7 +729,8 @@ def check(paths: Paths, env: dict | None = None) -> int:
         state_ok = stat.S_IMODE(paths.state_file.stat().st_mode) == 0o600 and stat.S_IMODE(paths.state_dir.stat().st_mode) == 0o700
     checks.append(("安装状态", state_ok, str(paths.state_file)))
     bash_text = paths.bashrc.read_text(encoding="utf-8") if paths.bashrc.exists() else ""
-    _, bash_ok = managed_path_block(bash_text, paths.shim_dir)
+    expected_bash, bash_ok = managed_path_block(bash_text, paths.shim_dir)
+    bash_ok = bash_ok and expected_bash == bash_text
     checks.append(("Bash PATH", bash_ok, str(paths.bashrc)))
     scripts_ok = all(path.is_file() and os.access(path, os.X_OK) for path in (paths.repo / "notify.py", paths.repo / "codex-hook.py", paths.repo / "codex-wrapper.py"))
     checks.append(("脚本权限", scripts_ok, str(paths.repo)))
@@ -693,7 +752,7 @@ def uninstall(paths: Paths, args: argparse.Namespace) -> int:
         if path == paths.env_file:
             continue
         current = file_hash(path)
-        if current != item.get("managed_hash"):
+        if current != item.get("managed_hash") or item.get("preserve"):
             action = "conflict"
             conflicts.append(item)
         else:

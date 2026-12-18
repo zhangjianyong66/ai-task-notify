@@ -71,7 +71,7 @@ class SetupConfigTest(unittest.TestCase):
         self.assertIn("UserPromptSubmit", data["hooks"])
         self.assertEqual(data["hooks"]["PreToolUse"][0], unrelated)
         question_group = data["hooks"]["PreToolUse"][1]
-        self.assertEqual(question_group["matcher"], "^(request_user_input|AskUserQuestion)$")
+        self.assertEqual(question_group["matcher"], "^(request_user_input|request_user_input_async|AskUserQuestion)$")
         self.assertEqual(question_group["hooks"][0]["command"], "python3 /repo/codex-hook.py")
         self.assertNotIn("async", question_group["hooks"][0])
         self.assertEqual(hooks, setup_config.merge_hooks(hooks, Path("/repo/codex-hook.py")))
@@ -101,6 +101,26 @@ class SetupConfigTest(unittest.TestCase):
             self.assertEqual(len(groups), 1)
             self.assertEqual(groups[0]["hooks"][0]["command"], "python3 '/new repo/codex-hook.py'")
 
+    def test_upgrade_old_matcher_preserves_other_handlers(self):
+        script = Path("/repo/codex-hook.py")
+        other = {"type": "command", "command": "unrelated"}
+        old = {"matcher": setup_config.OLD_QUESTION_MATCHER,
+               "hooks": [other, {"type": "command", "command": f"python3 {script}"}]}
+        merged = setup_config.merge_hooks(json.dumps({"hooks": {"PreToolUse": [old]}}), script)
+        groups = json.loads(merged)["hooks"]["PreToolUse"]
+        self.assertEqual(groups[0]["hooks"], [other])
+        self.assertEqual(groups[1]["matcher"], setup_config.QUESTION_HOOK_MATCHER)
+        self.assertEqual(merged, setup_config.merge_hooks(merged, script))
+
+    def test_managed_path_moves_after_nvm_once(self):
+        block, _ = setup_config.managed_path_block("", Path("/shim"))
+        source = block + 'export PATH="/nvm:$PATH"\n'
+        moved, _ = setup_config.managed_path_block(source, Path("/shim"))
+        self.assertTrue(moved.startswith("export PATH="))
+        self.assertEqual(setup_config.managed_path_block(moved, Path("/shim"))[0], moved)
+        self.assertEqual(setup_config.missing_notification_fields({"NOTIFY_CHANNELS": "sound"}), [])
+        self.assertTrue(setup_config.missing_notification_fields({}))
+
     def test_new_toml_keys_are_inserted_before_first_table(self):
         edited = setup_config.edit_config_toml(
             '[projects."/repo"]\ntrust_level = "trusted"\n',
@@ -117,6 +137,11 @@ class SetupConfigTest(unittest.TestCase):
         self.assertEqual(setup_config.install(paths, Args(), env), 0)
         self.assertEqual(stat.S_IMODE(paths.env_file.stat().st_mode), 0o600)
         self.assertEqual(setup_config.install(paths, Args(), env), 0)
+        self.assertEqual(setup_config.check(paths, env), 1)
+        env["PATH"] = str(paths.shim_dir) + os.pathsep + env["PATH"]
+        log = paths.codex_home / "log/codex-tui.log"
+        log.parent.mkdir()
+        log.touch()
         self.assertEqual(setup_config.check(paths, env), 0)
         self.assertEqual(setup_config.uninstall(paths, UninstallArgs()), 0)
         self.assertTrue(paths.env_file.exists())
@@ -139,6 +164,7 @@ class SetupConfigTest(unittest.TestCase):
         paths = setup_config.resolve_paths(repo, env)
         self.assertEqual(setup_config.install(paths, Args(), env), 0)
         paths.bashrc.write_text(paths.bashrc.read_text(encoding="utf-8") + "# user change\n", encoding="utf-8")
+        self.assertEqual(setup_config.install(paths, Args(), env), 0)
         self.assertEqual(setup_config.uninstall(paths, UninstallArgs()), 1)
         self.assertTrue(paths.bashrc.exists())
 

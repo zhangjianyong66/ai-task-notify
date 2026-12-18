@@ -98,6 +98,17 @@ class CodexHookParserTest(unittest.TestCase):
                     "option_labels": ["最小", "完整"],
                 })
 
+    def test_async_question_title_and_string_options(self):
+        payload = question_hook_payload("request_user_input_async")
+        payload["tool_input"]["questions"] = [{"title": "选择范围", "options": ["最小", "完整"]},
+                                              {"title": "说明原因"}]
+        event = codex_hook.parse_question_request(payload)
+        self.assertEqual(event["question_text"], "选择范围")
+        self.assertEqual(event["question_count"], 2)
+        self.assertEqual(event["option_labels"], ["最小", "完整"])
+        payload["tool_input"]["questions"].pop(0)
+        self.assertEqual(codex_hook.parse_question_request(payload)["option_labels"], [])
+
     def test_question_hook_ignores_other_tools_and_invalid_questions(self):
         self.assertIsNone(codex_hook.parse_question_request(question_hook_payload("request_user_input_async")))
         for questions in (None, [], [None], [{}], [{"question": " "}]):

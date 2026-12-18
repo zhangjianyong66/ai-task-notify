@@ -3,6 +3,7 @@
 AI Task Notify - Claude Code / Codex 任务完成通知脚本
 
 支持的通知渠道:
+- Linux 本机提示音 (sound)
 - 企业微信 (WeCom)
 - 飞书 (Feishu)
 - 钉钉 (DingTalk)
@@ -13,6 +14,8 @@ AI Task Notify - Claude Code / Codex 任务完成通知脚本
 2. Codex CLI (notify): 通过命令行参数接收 JSON
 """
 
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 import os
@@ -76,7 +79,7 @@ def load_env(env_path: Optional[str] = None) -> dict:
                 continue
             if "=" in line:
                 key, _, value = line.partition("=")
-                env[key.strip()] = value.strip()
+                env[key.strip()] = value.strip().strip("\"'")
 
     return env
 
@@ -91,7 +94,7 @@ def get_enabled_channels(env: dict) -> list:
     channels_str = get_config(env, "NOTIFY_CHANNELS", "")
     if not channels_str:
         return []
-    return [c.strip().lower() for c in channels_str.split(",") if c.strip()]
+    return list(dict.fromkeys(c.strip().lower() for c in channels_str.split(",") if c.strip()))
 
 
 def http_post(url: str, data: dict, headers: Optional[dict] = None) -> tuple:
@@ -108,8 +111,8 @@ def http_post(url: str, data: dict, headers: Optional[dict] = None) -> tuple:
             return resp.status, resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8")
-    except Exception as e:
-        return 0, str(e)
+    except (urllib.error.URLError, OSError):
+        return 0, ""
 
 
 # ============ 企业微信 ============
@@ -128,10 +131,7 @@ def send_wecom(env: dict, title: str, content: str) -> bool:
     }
 
     status, resp = http_post(webhook_url, data)
-    if status == 200:
-        result = json.loads(resp)
-        return result.get("errcode") == 0
-    return False
+    return webhook_result("wecom", status, resp)
 
 
 # ============ 飞书 ============
@@ -180,10 +180,7 @@ def send_feishu(env: dict, title: str, content: str) -> bool:
         data["sign"] = sign
 
     status, resp = http_post(webhook_url, data)
-    if status == 200:
-        result = json.loads(resp)
-        return result.get("code") == 0 or result.get("StatusCode") == 0
-    return False
+    return webhook_result("feishu", status, resp)
 
 
 # ============ 钉钉 ============
@@ -222,10 +219,7 @@ def send_dingtalk(env: dict, title: str, content: str) -> bool:
     }
 
     status, resp = http_post(webhook_url, data)
-    if status == 200:
-        result = json.loads(resp)
-        return result.get("errcode") == 0
-    return False
+    return webhook_result("dingtalk", status, resp)
 
 
 # ============ 邮件 ============
@@ -265,25 +259,80 @@ def send_email(env: dict, title: str, content: str) -> bool:
     msg.attach(MIMEText(content, "plain", "utf-8"))
     msg.attach(MIMEText(html_content, "html", "utf-8"))
 
+    client = smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
+    server = client(smtp_host, smtp_port, timeout=10)
     try:
-        if use_ssl:
-            server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10)
-        else:
-            server = smtplib.SMTP(smtp_host, smtp_port, timeout=10)
+        if not use_ssl:
             server.starttls()
-
         server.login(smtp_user, smtp_password)
-        server.sendmail(email_from, recipients, msg.as_string())
-        server.quit()
+        return not server.sendmail(email_from, recipients, msg.as_string())
+    finally:
+        server.close()
+
+
+class DeliveryError(Exception):
+    """仅接受固定错误类别或数字状态码，不携带服务端响应。"""
+
+    def __init__(self, reason, transient=False):
+        super().__init__(reason)
+        self.transient = transient
+
+
+def webhook_result(channel, status, response):
+    if status != 200:
+        raise DeliveryError(f"http_{status}" if status else "network_error",
+                            status in (0, 408, 429) or 500 <= status < 600)
+    result = json.loads(response)
+    code = (result.get("code", result.get("StatusCode")) if channel == "feishu"
+            else result.get("errcode"))
+    if code == 0:
         return True
-    except Exception as e:
-        print(f"Email error: {e}", file=sys.stderr)
-        return False
+    if not isinstance(code, int):
+        raise DeliveryError("invalid_response")
+    raise DeliveryError(f"api_{code}", (channel, code) in {
+        ("feishu", 9499), ("feishu", 99991400), ("wecom", 45009),
+    })
+
+
+SOUND_FILES = {
+    "agent-turn-complete": "complete",
+    "question-required": "message",
+    "approval-required": "bell",
+    "upstream-response-failed": "dialog-error",
+}
+
+
+def sound_path(event_type):
+    name = SOUND_FILES.get(event_type, "complete")
+    for theme in ("freedesktop", "Yaru"):
+        path = Path("/usr/share/sounds") / theme / "stereo" / (name + ".oga")
+        if path.is_file():
+            return path
+    return None
+
+
+def send_sound(env, title, content):
+    path = sound_path(env.get("_event_type", "test"))
+    if not path:
+        raise DeliveryError("missing_sound")
+    for player in ("pw-play", "paplay"):
+        executable = shutil.which(player)
+        if not executable:
+            continue
+        try:
+            result = subprocess.run([executable, str(path)], timeout=5, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    raise DeliveryError("playback_failed")
 
 
 # ============ 通知调度 ============
 
 CHANNEL_HANDLERS = {
+    "sound": send_sound,
     "wecom": send_wecom,
     "feishu": send_feishu,
     "dingtalk": send_dingtalk,
@@ -291,21 +340,66 @@ CHANNEL_HANDLERS = {
 }
 
 
-def send_notification(env: dict, title: str, content: str) -> dict:
-    """发送通知到所有启用的渠道"""
-    channels = get_enabled_channels(env)
-    results = {}
+LOG_LIMIT = 1024 * 1024
 
-    for channel in channels:
-        handler = CHANNEL_HANDLERS.get(channel)
-        if handler:
-            try:
-                results[channel] = handler(env, title, content)
-            except Exception as e:
-                print(f"Channel {channel} error: {e}", file=sys.stderr)
-                results[channel] = False
 
-    return results
+def record_delivery(event_type, channel, success, attempts, reason):
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    directory = root / "ai-task-notify"
+    path = directory / "delivery.jsonl"
+    record = {"time": datetime.now().astimezone().isoformat(), "event": event_type,
+              "channel": channel, "success": success, "attempts": attempts, "reason": reason}
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as log:
+            if os.name == "posix":
+                import fcntl
+                fcntl.flock(log, fcntl.LOCK_EX)
+                os.fchmod(log.fileno(), 0o600)
+            line = (json.dumps(record) + "\n").encode()
+            if os.fstat(log.fileno()).st_size + len(line) > LOG_LIMIT:
+                log.truncate(0)
+            log.write(line)
+    except OSError:
+        print("Cannot write delivery log", file=sys.stderr)
+
+
+def deliver(channel, env, title, content, event_type, retries):
+    handler = CHANNEL_HANDLERS[channel]
+    for attempt in range(1, retries + 2):
+        transient = False
+        try:
+            ok = handler(env, title, content)
+            reason = "" if ok else "missing_config_or_rejected"
+        except Exception as exc:
+            ok = False
+            reason = type(exc).__name__
+            if isinstance(exc, DeliveryError):
+                reason, transient = str(exc), exc.transient
+            elif isinstance(exc, smtplib.SMTPResponseException):
+                reason = f"smtp_{exc.smtp_code}"
+                transient = 400 <= exc.smtp_code < 500
+            elif isinstance(exc, smtplib.SMTPServerDisconnected):
+                transient = True
+            elif isinstance(exc, OSError) and not isinstance(exc, smtplib.SMTPException):
+                transient = True
+        if not transient or attempt > retries:
+            break
+        time.sleep(2 ** (attempt - 1))
+    record_delivery(event_type, channel, ok, attempt, reason)
+    return ok
+
+
+def send_notification(env: dict, title: str, content: str, event_type="test", retries=2) -> dict:
+    """各渠道独立投递，结果按配置顺序返回。"""
+    channels = [c for c in get_enabled_channels(env) if c in CHANNEL_HANDLERS]
+    if not channels:
+        return {}
+    safe_event = event_type if event_type in (*SOUND_FILES, "test", "Stop", "Notification", "stop") else "other"
+    with ThreadPoolExecutor(max_workers=len(channels)) as pool:
+        jobs = {c: pool.submit(deliver, c, dict(env, _event_type=safe_event),
+                               title, content, safe_event, retries) for c in channels}
+        return {c: job.result() for c, job in jobs.items()}
 
 
 def format_json_block(data: dict, limit: int = 1000) -> str:
@@ -479,7 +573,7 @@ def format_message(source: str, event_type: str, data: dict) -> tuple:
 {format_option_labels(data.get('option_labels') or [])}"""
         elif event_type == "upstream-response-failed":
             category_labels = {
-                "authentication": "认证失败",
+                "authentication": "认证或授权失败",
                 "rate-limit": "限流或额度不足",
                 "stream-connect": "响应流连接失败",
                 "stream-disconnected": "响应流中断",
@@ -602,7 +696,7 @@ def main() -> int:
     title, content = format_message(source, event_type, data)
 
     # 发送通知
-    results = send_notification(env, title, content)
+    results = send_notification(env, title, content, event_type)
 
     # 输出结果
     success_count = sum(1 for v in results.values() if v)

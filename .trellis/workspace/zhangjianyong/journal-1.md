@@ -180,3 +180,28 @@ Topics: [.trellis/spec/project/codex-notification-integration.md](../../spec/pro
 ### Testing
 
 - python3 -m unittest test_codex_wrapper.py（15 项通过）
+
+
+## Session 7: 修复 Codex 异步提问和最终失败漏报，启用提示音与飞书
+<!-- trellis-session: v=3 fp=730ae3c1e0526ac6 -->
+
+**Date**: 2026-12-18
+**Task**: 修复 Codex 异步提问和最终失败漏报，启用提示音与飞书
+**Branch**: `main`
+
+### Summary
+
+Codex 0.178.0 的异步提问使用 title 和字符串选项，最终失败可能仅在 SQLite 中出现。本机已修复 NVM 之后的 wrapper 顺序并补齐提问 hook，保留审批和飞书配置。模型重试保持静默。
+Topics: [.trellis/spec/project/codex-notification-integration.md](../../spec/project/codex-notification-integration.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- 57 项单元测试通过，隔离验证六个事件，实测播放器与飞书均成功。新 Bash check 通过。
+
+### Next Steps
+
+- 用户在新 Codex 会话中通过 /hooks 审核新增 PreToolUse。
