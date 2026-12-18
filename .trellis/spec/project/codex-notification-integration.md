@@ -6,6 +6,20 @@
 - 2026-12-18 已实现同步及异步提问提醒。此前仅匹配 `request_user_input` 和 `AskUserQuestion`，会遗漏新版 Codex 的 `request_user_input_async`。现在精确匹配这三种名称，每次有效调用在工具执行前提醒一次。同步提问读取 `question` 和选项的 `label`，异步提问读取 `title` 和字符串选项。
 - 2026-12-01：原 0.144.5+ 接入由 wrapper 解析提问日志。提问迁到官方 hook 后，安装器基线升至 0.172.0。参见[官方接口调研](../../research/codex-official-hooks-coverage.md)。
 
+## 桌面管理与事件规则（2026-12-18 已实现）
+
+桌面管理器与命令行共用仓库的 `.env`。默认渠道由 `NOTIFY_CHANNELS` 指定，每项事件规则留空或省略时继承默认值，`off` 关闭对应通知，逗号分隔的渠道列表替代默认值。可以仅为某类事件启用某个渠道。进程环境变量按同名键优先。安装器检查所有选中渠道的必填字段。
+
+| 配置键 | 事件 |
+| --- | --- |
+| `NOTIFY_CHANNELS_COMPLETE` | Codex 完成、Claude Code 和 Kimi 的 Stop |
+| `NOTIFY_CHANNELS_QUESTION` | Codex 提问 |
+| `NOTIFY_CHANNELS_APPROVAL` | Codex 审批及 Kimi 的 permission_prompt |
+| `NOTIFY_CHANNELS_FAILURE` | Codex 上游最终失败 |
+| `NOTIFY_CHANNELS_KIMI` | 其余 Kimi Notification |
+
+`notify.test_channel(env, channel)` 只投递用户明确选择的单个渠道，记录为 `test`。桌面进程不参与正常投递。[桌面管理器使用说明](../../../docs/desktop.md)包含启动、刷新和卸载方式。
+
 ## Codex 通知入口
 
 ### 1. Scope / Trigger
@@ -43,7 +57,7 @@
 - 兼容 `turn.id`、`turn_id`、`sub_id` 和 `thread.id`、`thread_id`。同一用户最近 256 个失败键的摘要存放在状态目录的 `failures.json`，缺少标识时按错误摘要和 10 秒时间段去重。
 - `NOTIFY_CHANNELS=sound,feishu` 同时启用本机音效和飞书。各渠道并行独立投递。Linux 优先用 `pw-play`，失败时尝试 `paplay`，从 freedesktop 或 Yaru 的 stereo 目录读取 OGA 文件。完成、提问、审批、失败分别使用 `complete`、`message`、`bell`、`dialog-error`。
 - 通知服务的临时网络错误、HTTP 408/429/5xx、支持的限流码及 SMTP 4xx 最多额外重试两次，分别等待 1 秒和 2 秒。上游模型的中间重试始终静默。
-- `${XDG_STATE_HOME:-$HOME/.local/state}/ai-task-notify/delivery.jsonl` 权限为 0600，仅记录时间、事件、渠道、成功状态、尝试次数和错误类别或数字码。下一条将超过 1 MiB 时清空旧记录。日志只能证明通知脚本执行到投递阶段，不能证明用户已听见或已读。
+- `${XDG_STATE_HOME:-$HOME/.local/state}/ai-task-notify/delivery.jsonl` 权限为 0600，记录时间、事件、渠道、成功状态、尝试次数、错误类别或数字码及随机生成的 `notification_id`。同次调度的所有渠道共用这个标识，旧日志没有标识时逐条显示。下一条将超过 1 MiB 时清空旧记录。日志只能证明通知脚本执行到投递阶段，不能证明用户已听见或已读。
 - 配置覆盖项包括 `CODEX_WRAPPER_REAL_CODEX`、`CODEX_WRAPPER_LOG_PATH` 和 `CODEX_WRAPPER_NOTIFY_SCRIPT`，最后一项适用于提问与最终失败通知。
 - 用户级配置需要 `log_dir`；用户级 hook 放在 `~/.codex/hooks.json`，修改后由用户在 `/hooks` 信任。
 
@@ -75,7 +89,7 @@
 - `test_codex_hook.py`：审批摘要、三种提问工具名、无效载荷、重复提问、脚本覆盖及启动失败时的退出行为。
 - `test_codex_wrapper.py`：忽略提问日志和中间重试、错误分类、HTTP 状态、双日志源、跨窗口去重、轮换和退出前读取。
 - `test_notify.py`：完成/审批/提问/失败格式、Bearer/API key/URL 查询参数/长密钥脱敏、后台进程启动参数、声音回退、渠道并发、重试及私有日志。
-- 全量命令：`python3 -m unittest test_setup_config.py test_codex_wrapper.py test_notify.py test_codex_hook.py`。
+- 核心测试命令：`python3 -m unittest test_setup_config.py test_codex_wrapper.py test_notify.py test_codex_hook.py`。
 - 断言重点：测试不得访问真实 webhook、SMTP、用户日志或真实 Codex 会话；已知事件格式不得包含原始 JSON 块。
 
 ### 7. Wrong vs Correct

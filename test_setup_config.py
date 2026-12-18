@@ -22,6 +22,86 @@ class UninstallArgs:
 
 
 class SetupConfigTest(unittest.TestCase):
+    def test_rule_fields_public_order_and_known_fields(self):
+        self.assertEqual(setup_config.RULE_FIELDS, (
+            "NOTIFY_CHANNELS_COMPLETE", "NOTIFY_CHANNELS_QUESTION", "NOTIFY_CHANNELS_APPROVAL",
+            "NOTIFY_CHANNELS_FAILURE", "NOTIFY_CHANNELS_KIMI",
+        ))
+        self.assertTrue(set(setup_config.RULE_FIELDS) <= setup_config.ALL_KNOWN_FIELDS)
+
+    def test_every_rule_validates_channels_and_credentials(self):
+        for field in setup_config.RULE_FIELDS:
+            with self.subTest(field=field):
+                values = {"NOTIFY_CHANNELS": "sound", field: " Feishu,feishu,unknown "}
+                self.assertEqual(setup_config.missing_notification_fields(values),
+                                 [f"{field}(unknown)", "FEISHU_WEBHOOK_URL"])
+                values[field] = "OFF"
+                self.assertEqual(setup_config.missing_notification_fields(values), [])
+                values[field] = "off,sound"
+                self.assertEqual(setup_config.missing_notification_fields(values), [f"{field}(off)"])
+                values[field] = "  "
+                self.assertEqual(setup_config.missing_notification_fields(values), [])
+                values[field] = ", ,"
+                self.assertEqual(setup_config.missing_notification_fields(values), [field])
+
+    def test_validation_accumulates_all_rules_and_deduplicates_credentials(self):
+        values = dict.fromkeys(setup_config.RULE_FIELDS, "feishu,email,unknown")
+        values.update(NOTIFY_CHANNELS="invalid", SMTP_HOST="  ")
+        missing = setup_config.missing_notification_fields(values)
+        for field in setup_config.RULE_FIELDS:
+            self.assertIn(f"{field}(unknown)", missing)
+        self.assertIn("NOTIFY_CHANNELS(invalid)", missing)
+        self.assertIn("SMTP_HOST", missing)
+        self.assertEqual(missing.count("FEISHU_WEBHOOK_URL"), 1)
+        self.assertEqual(missing.count("SMTP_PASSWORD"), 1)
+        self.assertNotIn("FEISHU_SECRET", missing)
+
+    def test_rule_only_configuration_and_disabled_rules(self):
+        self.assertEqual(setup_config.missing_notification_fields(
+            {"NOTIFY_CHANNELS_COMPLETE": "sound"}), [])
+        self.assertEqual(setup_config.missing_notification_fields(
+            dict.fromkeys(setup_config.RULE_FIELDS, "off")), [])
+        self.assertEqual(setup_config.missing_notification_fields(
+            {"NOTIFY_CHANNELS": "off"}), ["NOTIFY_CHANNELS(off)"])
+        self.assertEqual(setup_config.missing_notification_fields({}), ["NOTIFY_CHANNELS"])
+
+    def test_env_content_roundtrip_preserves_unknown_fields_and_comments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            original = "# keep comment\nUNKNOWN='unchanged value'\nNOTIFY_CHANNELS=sound\nNOTIFY_CHANNELS_COMPLETE=off\n"
+            path.write_text(original, encoding="utf-8")
+            values = dict.fromkeys(setup_config.RULE_FIELDS, "feishu")
+            values.update(NOTIFY_CHANNELS="sound,email", UNKNOWN="do not overwrite")
+            content = setup_config._env_content(path, values)
+            self.assertIn("# keep comment\nUNKNOWN='unchanged value'\n", content)
+            self.assertEqual(content.count("NOTIFY_CHANNELS_COMPLETE="), 1)
+            path.write_text(content, encoding="utf-8")
+            self.assertEqual(setup_config._env_content(path, values), content)
+            loaded = setup_config.load_dotenv(path)
+            for field in setup_config.RULE_FIELDS:
+                self.assertEqual(loaded[field], "feishu")
+            self.assertEqual(loaded["UNKNOWN"], "unchanged value")
+
+    def test_env_content_new_file_orders_rules_and_does_not_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            values = dict.fromkeys(("NOTIFY_CHANNELS", *setup_config.RULE_FIELDS), "sound")
+            content = setup_config._env_content(path, values)
+            self.assertEqual([line.split("=", 1)[0] for line in content.splitlines()],
+                             ["NOTIFY_CHANNELS", *setup_config.RULE_FIELDS])
+            self.assertFalse(path.exists())
+
+    def test_effective_env_overrides_all_rule_fields_without_persisting(self):
+        temp, repo, env = self.make_fixture()
+        self.addCleanup(temp.cleanup)
+        paths = setup_config.resolve_paths(repo, env)
+        original = paths.env_file.read_bytes()
+        env.update(dict.fromkeys(setup_config.RULE_FIELDS, "sound"))
+        values = setup_config.effective_env(paths, env)
+        for field in setup_config.RULE_FIELDS:
+            self.assertEqual(values[field], "sound")
+        self.assertEqual(paths.env_file.read_bytes(), original)
+
     def make_fixture(self, version="0.172.0"):
         temp = tempfile.TemporaryDirectory()
         root = Path(temp.name)

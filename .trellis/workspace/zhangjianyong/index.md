@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 7
+- **Total Sessions**: 8
 - **Last Active**: 2026-12-18
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~207 | Active |
+| `journal-1.md` | ~228 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 8 | 2026-12-18 | GNOME 桌面通知管理器与按事件投递 | - | `main` |
 | 7 | 2026-12-18 | 修复 Codex 异步提问和最终失败漏报，启用提示音与飞书 | - | `main` |
 | 6 | 2026-12-14 | 减少 Codex 多窗口日志缺失误报 | - | `main` |
 | 5 | 2026-12-01 | 将 Codex 提问通知迁到官方 PreToolUse | - | `main` |

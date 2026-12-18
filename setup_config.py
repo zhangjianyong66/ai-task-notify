@@ -35,6 +35,10 @@ STATE_SCHEMA = 1
 PATH_START = "# ai-task-notify: begin managed PATH"
 PATH_END = "# ai-task-notify: end managed PATH"
 KNOWN_CHANNELS = ("sound", "wecom", "feishu", "dingtalk", "email")
+RULE_FIELDS = (
+    "NOTIFY_CHANNELS_COMPLETE", "NOTIFY_CHANNELS_QUESTION", "NOTIFY_CHANNELS_APPROVAL",
+    "NOTIFY_CHANNELS_FAILURE", "NOTIFY_CHANNELS_KIMI",
+)
 CHANNEL_FIELDS = {
     "sound": (),
     "wecom": (("WECOM_WEBHOOK_URL", False),),
@@ -48,7 +52,7 @@ CHANNEL_FIELDS = {
 }
 SENSITIVE_FIELDS = {field for fields in CHANNEL_FIELDS.values() for field, secret in fields if secret}
 OPTIONAL_FIELDS = {"FEISHU_SECRET", "DINGTALK_SECRET", "SMTP_PORT", "SMTP_USE_SSL"}
-ALL_KNOWN_FIELDS = {"NOTIFY_CHANNELS"} | {
+ALL_KNOWN_FIELDS = {"NOTIFY_CHANNELS", *RULE_FIELDS} | {
     field for fields in CHANNEL_FIELDS.values() for field, _ in fields
 }
 
@@ -126,8 +130,8 @@ def effective_env(paths: Paths, env: dict | None = None) -> dict[str, str]:
     return values
 
 
-def enabled_channels(values: dict[str, str]) -> list[str]:
-    raw = values.get("NOTIFY_CHANNELS", "")
+def enabled_channels(values: dict[str, str], field: str = "NOTIFY_CHANNELS") -> list[str]:
+    raw = values.get(field, "")
     result = []
     for item in raw.split(","):
         channel = item.strip().lower()
@@ -137,19 +141,28 @@ def enabled_channels(values: dict[str, str]) -> list[str]:
 
 
 def missing_notification_fields(values: dict[str, str]) -> list[str]:
+    """检查全局和全部事件规则，返回错误字段及缺失凭据名称。"""
     missing: list[str] = []
-    channels = enabled_channels(values)
-    if not channels:
-        return ["NOTIFY_CHANNELS"]
-    unknown = [channel for channel in channels if channel not in KNOWN_CHANNELS]
-    if unknown:
-        return [f"NOTIFY_CHANNELS({channel})" for channel in unknown]
+    channels: list[str] = []
+    if not any(values.get(field, "").strip() for field in ("NOTIFY_CHANNELS", *RULE_FIELDS)):
+        missing.append("NOTIFY_CHANNELS")
+    for field in ("NOTIFY_CHANNELS", *RULE_FIELDS):
+        selected = enabled_channels(values, field)
+        if values.get(field, "").strip() and not selected:
+            missing.append(field)
+        if field in RULE_FIELDS and selected == ["off"]:
+            continue
+        for channel in selected:
+            if channel not in KNOWN_CHANNELS:
+                missing.append(f"{field}({channel})")
+            elif channel not in channels:
+                channels.append(channel)
     for channel in channels:
         for field, _ in CHANNEL_FIELDS[channel]:
             value = values.get(field, "")
-            if not value and field not in OPTIONAL_FIELDS:
+            if not value.strip() and field not in OPTIONAL_FIELDS:
                 missing.append(field)
-    return missing
+    return list(dict.fromkeys(missing))
 
 
 def format_plan(items: Iterable[dict]) -> str:
@@ -520,14 +533,16 @@ def _save_state(paths: Paths, state: dict) -> None:
 
 def _interactive_env(paths: Paths, values: dict[str, str]) -> dict[str, str]:
     current = copy.deepcopy(values)
-    if enabled_channels(current) and not missing_notification_fields(current):
+    if not missing_notification_fields(current):
         reuse = input("已有通知配置完整，直接复用？[Y/n] ").strip().lower()
         if reuse not in {"n", "no"}:
             return current
     default = ",".join(enabled_channels(current))
     selected = input(f"通知渠道（逗号分隔，支持 sound/wecom/feishu/dingtalk/email） [{default}]: ").strip() or default
     current["NOTIFY_CHANNELS"] = selected
-    for channel in enabled_channels(current):
+    channels = dict.fromkeys(channel for field in ("NOTIFY_CHANNELS", *RULE_FIELDS)
+                             for channel in enabled_channels(current, field))
+    for channel in channels:
         if channel not in CHANNEL_FIELDS:
             continue
         for field, secret in CHANNEL_FIELDS[channel]:
@@ -555,7 +570,7 @@ def _env_content(path: Path, values: dict[str, str]) -> str:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         lines = []
-    ordered = ["NOTIFY_CHANNELS"] + [field for channel in KNOWN_CHANNELS for field, _ in CHANNEL_FIELDS[channel]]
+    ordered = ["NOTIFY_CHANNELS", *RULE_FIELDS] + [field for channel in KNOWN_CHANNELS for field, _ in CHANNEL_FIELDS[channel]]
     seen: set[str] = set()
     result: list[str] = []
     for line in lines:
@@ -682,7 +697,7 @@ def check(paths: Paths, env: dict | None = None) -> int:
     checks.append(("Codex", codex is not None, str(codex or error)))
     missing = missing_notification_fields(values)
     checks.append(("通知配置", not missing, "完整" if not missing else "缺少: " + ", ".join(missing)))
-    if "sound" in enabled_channels(values):
+    if any("sound" in enabled_channels(values, field) for field in ("NOTIFY_CHANNELS", *RULE_FIELDS)):
         from notify import SOUND_FILES, sound_path
         player = shutil.which("pw-play", path=process_env.get("PATH")) or shutil.which(
             "paplay", path=process_env.get("PATH"))

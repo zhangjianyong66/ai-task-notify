@@ -8,6 +8,18 @@
 - 按需准备群机器人 Webhook、SMTP 账号或 Linux 系统音效和播放器（`pw-play` 或 `paplay`）
 - Codex CLI 0.172.0+
 
+## Linux 桌面管理器（可选）
+
+在支持托盘的 GNOME 桌面中，使用系统 Python 安装并启动「AI 任务通知」。
+
+```bash
+/usr/bin/python3 desktop_install.py install
+```
+
+点击右上角铃铛可查看最近五次通知、设置渠道和事件规则。也可以从应用菜单打开窗口。在「程序设置」中可关闭登录自动启动。退出桌面程序后通知仍会投递。
+
+[桌面使用、依赖与卸载](docs/desktop.md) · [事件规则与投递日志](.trellis/spec/project/codex-notification-integration.md)
+
 ## Codex 一键配置
 
 Linux + Bash 用户推荐从仓库根目录运行统一入口：

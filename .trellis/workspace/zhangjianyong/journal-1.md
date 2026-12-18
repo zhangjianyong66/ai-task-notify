@@ -205,3 +205,24 @@ Topics: [.trellis/spec/project/codex-notification-integration.md](../../spec/pro
 ### Next Steps
 
 - 用户在新 Codex 会话中通过 /hooks 审核新增 PreToolUse。
+
+
+## Session 8: GNOME 桌面通知管理器与按事件投递
+<!-- trellis-session: v=3 fp=0767326d1ddf1ee9 -->
+
+**Date**: 2026-12-18
+**Task**: GNOME 桌面通知管理器与按事件投递
+**Branch**: `main`
+
+### Summary
+
+完成托盘、渠道与规则编辑、日志分组和用户级登录启动。本机保留提示音和飞书默认值。
+Topics: [.trellis/spec/project/codex-notification-integration.md](../../spec/project/codex-notification-integration.md)
+
+### Git Commits
+
+(No associated commits)
+
+### Testing
+
+- 独立会话 102 项测试通过，GNOME 已显示托盘，登录启动项通过 desktop-file-validate。

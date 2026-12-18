@@ -24,6 +24,7 @@ import hmac
 import hashlib
 import base64
 import time
+import uuid
 import subprocess
 import urllib.request
 import urllib.error
@@ -89,9 +90,23 @@ def get_config(env: dict, key: str, default: str = "") -> str:
     return os.environ.get(key, env.get(key, default))
 
 
-def get_enabled_channels(env: dict) -> list:
-    """获取启用的通知渠道列表"""
+EVENT_RULES = {
+    "agent-turn-complete": "NOTIFY_CHANNELS_COMPLETE",
+    "question-required": "NOTIFY_CHANNELS_QUESTION",
+    "approval-required": "NOTIFY_CHANNELS_APPROVAL",
+    "upstream-response-failed": "NOTIFY_CHANNELS_FAILURE",
+    "Notification": "NOTIFY_CHANNELS_KIMI",
+}
+
+
+def get_enabled_channels(env: dict, event_type: str = "test") -> list:
+    """空事件规则继承全局配置，off 关闭该事件。"""
     channels_str = get_config(env, "NOTIFY_CHANNELS", "")
+    rule = EVENT_RULES.get(event_type)
+    if rule:
+        channels_str = get_config(env, rule, "").strip() or channels_str
+    if channels_str.strip().lower() == "off":
+        return []
     if not channels_str:
         return []
     return list(dict.fromkeys(c.strip().lower() for c in channels_str.split(",") if c.strip()))
@@ -235,7 +250,7 @@ def send_email(env: dict, title: str, content: str) -> bool:
     if not all([smtp_host, smtp_user, smtp_password, email_from, email_to]):
         return False
 
-    smtp_port = int(get_config(env, "SMTP_PORT", "465"))
+    smtp_port = int(get_config(env, "SMTP_PORT") or "465")
     use_ssl = get_config(env, "SMTP_USE_SSL", "true").lower() == "true"
 
     recipients = [e.strip() for e in email_to.split(",") if e.strip()]
@@ -343,12 +358,13 @@ CHANNEL_HANDLERS = {
 LOG_LIMIT = 1024 * 1024
 
 
-def record_delivery(event_type, channel, success, attempts, reason):
+def record_delivery(event_type, channel, success, attempts, reason, notification_id=None):
     root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     directory = root / "ai-task-notify"
     path = directory / "delivery.jsonl"
     record = {"time": datetime.now().astimezone().isoformat(), "event": event_type,
-              "channel": channel, "success": success, "attempts": attempts, "reason": reason}
+              "channel": channel, "success": success, "attempts": attempts, "reason": reason,
+              "notification_id": notification_id or uuid.uuid4().hex}
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as log:
@@ -364,7 +380,7 @@ def record_delivery(event_type, channel, success, attempts, reason):
         print("Cannot write delivery log", file=sys.stderr)
 
 
-def deliver(channel, env, title, content, event_type, retries):
+def deliver(channel, env, title, content, event_type, retries, notification_id=None):
     handler = CHANNEL_HANDLERS[channel]
     for attempt in range(1, retries + 2):
         transient = False
@@ -386,20 +402,35 @@ def deliver(channel, env, title, content, event_type, retries):
         if not transient or attempt > retries:
             break
         time.sleep(2 ** (attempt - 1))
-    record_delivery(event_type, channel, ok, attempt, reason)
+    record_delivery(event_type, channel, ok, attempt, reason, notification_id)
     return ok
 
 
 def send_notification(env: dict, title: str, content: str, event_type="test", retries=2) -> dict:
     """各渠道独立投递，结果按配置顺序返回。"""
-    channels = [c for c in get_enabled_channels(env) if c in CHANNEL_HANDLERS]
+    if event_type in {"Stop", "stop"}:
+        event_type = "agent-turn-complete"
+    channels = get_enabled_channels(env, event_type)
+    return _dispatch_channels(env, channels, title, content, event_type, retries)
+
+
+def _dispatch_channels(env, channels, title, content, event_type, retries):
+    channels = [c for c in channels if c in CHANNEL_HANDLERS]
     if not channels:
         return {}
-    safe_event = event_type if event_type in (*SOUND_FILES, "test", "Stop", "Notification", "stop") else "other"
+    safe_event = event_type if event_type in (*SOUND_FILES, "test", "Notification") else "other"
+    notification_id = uuid.uuid4().hex
     with ThreadPoolExecutor(max_workers=len(channels)) as pool:
         jobs = {c: pool.submit(deliver, c, dict(env, _event_type=safe_event),
-                               title, content, safe_event, retries) for c in channels}
+                               title, content, safe_event, retries, notification_id) for c in channels}
         return {c: job.result() for c, job in jobs.items()}
+
+
+def test_channel(env: dict, channel: str) -> bool:
+    """显式测试单个渠道，忽略全局及事件渠道选择，仍读取渠道凭据。"""
+    results = _dispatch_channels(env, [channel], "AI Task Notify 配置测试",
+                                 "通知渠道测试。", "test", 2)
+    return results.get(channel, False)
 
 
 def format_json_block(data: dict, limit: int = 1000) -> str:
@@ -671,17 +702,11 @@ def main() -> int:
     # 加载配置
     env = load_env()
 
-    # 检查是否有启用的渠道
-    channels = get_enabled_channels(env)
-    if not channels:
-        print("No notification channels enabled", file=sys.stderr)
-        return 0
-
     # 解析输入
     source, event_type, data = parse_input()
 
     # Kimi Stop hook 防循环：如果 stop_hook_active 为 true，跳过通知
-    if source == "kimi" and event_type == "Stop" and data.get("stop_hook_active"):
+    if source == "kimi" and event_type == "Stop" and data and data.get("stop_hook_active"):
         return 0
 
     if data is None:
@@ -694,6 +719,16 @@ def main() -> int:
 
     # 格式化消息
     title, content = format_message(source, event_type, data)
+
+    if event_type in {"Stop", "stop"}:
+        event_type = "agent-turn-complete"
+    elif (source == "kimi" and event_type == "Notification"
+          and data.get("notification_type") == "permission_prompt"):
+        event_type = "approval-required"
+
+    if not get_enabled_channels(env, event_type):
+        print("No notification channels enabled", file=sys.stderr)
+        return 0
 
     # 发送通知
     results = send_notification(env, title, content, event_type)

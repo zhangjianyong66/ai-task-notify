@@ -3,15 +3,20 @@ import os
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import notify
 
 
 class NotifyChannelConfigTest(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_feishu_and_email_channels_are_enabled_together(self):
         env = {"NOTIFY_CHANNELS": "feishu,email"}
 
@@ -21,6 +26,23 @@ class NotifyChannelConfigTest(unittest.TestCase):
         env = {"NOTIFY_CHANNELS": "feishu, email"}
 
         self.assertEqual(notify.get_enabled_channels(env), ["feishu", "email"])
+
+    def test_all_event_rules_override_inherit_and_disable(self):
+        for event, field in notify.EVENT_RULES.items():
+            with self.subTest(event=event):
+                env = {"NOTIFY_CHANNELS": "sound", field: " Feishu, feishu, email "}
+                self.assertEqual(notify.get_enabled_channels(env, event), ["feishu", "email"])
+                env[field] = "  "
+                self.assertEqual(notify.get_enabled_channels(env, event), ["sound"])
+                env[field] = " OFF "
+                self.assertEqual(notify.get_enabled_channels(env, event), [])
+
+    def test_process_environment_overrides_event_rule(self):
+        env = {"NOTIFY_CHANNELS": "sound", "NOTIFY_CHANNELS_QUESTION": "feishu"}
+        with patch.dict(os.environ, {"NOTIFY_CHANNELS_QUESTION": "email"}):
+            self.assertEqual(notify.get_enabled_channels(env, "question-required"), ["email"])
+        with patch.dict(os.environ, {"NOTIFY_CHANNELS_QUESTION": ""}):
+            self.assertEqual(notify.get_enabled_channels(env, "question-required"), ["sound"])
 
 
 class NotifyDispatchTest(unittest.TestCase):
@@ -36,6 +58,123 @@ class NotifyDispatchTest(unittest.TestCase):
     def tearDown(self):
         notify.CHANNEL_HANDLERS.clear()
         notify.CHANNEL_HANDLERS.update(self.original_handlers)
+
+    def test_notification_id_groups_channels_and_changes_for_next_event(self):
+        with patch.dict(notify.CHANNEL_HANDLERS, {"feishu": Mock(return_value=True),
+                                                "email": Mock(return_value=False)}):
+            for _ in range(2):
+                notify.send_notification({"NOTIFY_CHANNELS": "feishu,email"}, "", "",
+                                         "question-required")
+        records = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual(len(records), 4)
+        self.assertEqual(records[0]["notification_id"], records[1]["notification_id"])
+        self.assertEqual(records[2]["notification_id"], records[3]["notification_id"])
+        self.assertNotEqual(records[0]["notification_id"], records[2]["notification_id"])
+        self.assertEqual({row["event"] for row in records}, {"question-required"})
+        self.assertTrue(all(len(row["notification_id"]) == 32 for row in records))
+
+    def test_single_channel_test_ignores_all_channel_selection_overrides(self):
+        handlers = {name: Mock(return_value=True) for name in self.original_handlers}
+        env = {"NOTIFY_CHANNELS": "email", "NOTIFY_CHANNELS_COMPLETE": "off",
+               "FEISHU_WEBHOOK_URL": "https://example.invalid/test"}
+        with patch.dict(notify.CHANNEL_HANDLERS, handlers, clear=True), \
+             patch.dict(os.environ, {"NOTIFY_CHANNELS": "sound,wecom,dingtalk",
+                                     "NOTIFY_CHANNELS_COMPLETE": "email"}):
+            self.assertIs(notify.test_channel(env, "feishu"), True)
+        handlers["feishu"].assert_called_once()
+        sent_env = handlers["feishu"].call_args.args[0]
+        self.assertEqual(sent_env["_event_type"], "test")
+        self.assertEqual(sent_env["FEISHU_WEBHOOK_URL"], env["FEISHU_WEBHOOK_URL"])
+        for name, handler in handlers.items():
+            if name != "feishu":
+                handler.assert_not_called()
+        record = json.loads(self.log.read_text())
+        self.assertEqual((record["event"], record["channel"]), ("test", "feishu"))
+        self.assertEqual(env["NOTIFY_CHANNELS"], "email")
+
+    def test_single_channel_test_failure_and_unknown_channel(self):
+        handler = Mock(return_value=False)
+        with patch.dict(notify.CHANNEL_HANDLERS, {"email": handler}, clear=True):
+            self.assertIs(notify.test_channel({}, "email"), False)
+            self.assertIs(notify.test_channel({}, "unknown"), False)
+        handler.assert_called_once()
+        self.assertEqual(len(self.log.read_text().splitlines()), 1)
+
+    def test_each_explicit_channel_dispatches_alone_with_environment_override(self):
+        for channel in self.original_handlers:
+            handlers = {name: Mock(return_value=True) for name in self.original_handlers}
+            with self.subTest(channel=channel), \
+                 patch.dict(notify.CHANNEL_HANDLERS, handlers, clear=True), \
+                 patch.dict(os.environ, {"NOTIFY_CHANNELS": "sound,feishu,email,wecom,dingtalk"}):
+                self.assertTrue(notify.test_channel({"NOTIFY_CHANNELS": ""}, channel))
+                for name, handler in handlers.items():
+                    self.assertEqual(handler.call_count, int(name == channel))
+
+    def test_main_routes_rules_and_logs_canonical_events(self):
+        cases = [
+            ("codex", "agent-turn-complete", {}, "NOTIFY_CHANNELS_COMPLETE", "agent-turn-complete"),
+            ("claude-code", "stop", {}, "NOTIFY_CHANNELS_COMPLETE", "agent-turn-complete"),
+            ("kimi", "Stop", {}, "NOTIFY_CHANNELS_COMPLETE", "agent-turn-complete"),
+            ("codex-hook", "question-required", {}, "NOTIFY_CHANNELS_QUESTION", "question-required"),
+            ("codex-hook", "approval-required", {}, "NOTIFY_CHANNELS_APPROVAL", "approval-required"),
+            ("codex-wrapper", "upstream-response-failed", {}, "NOTIFY_CHANNELS_FAILURE", "upstream-response-failed"),
+            ("kimi", "Notification", {"notification_type": "permission_prompt"},
+             "NOTIFY_CHANNELS_APPROVAL", "approval-required"),
+            ("kimi", "Notification", {"notification_type": "info"}, "NOTIFY_CHANNELS_KIMI", "Notification"),
+        ]
+        for source, event, extra, rule, logged_event in cases:
+            with self.subTest(source=source, event=event, extra=extra):
+                handler = Mock(return_value=True)
+                env = {rule: "feishu", "NOTIFY_CHANNELS_KIMI": "off"}
+                env[rule] = "feishu"
+                data = {"cwd": "/test", **extra}
+                if source == "kimi":
+                    argv = ["notify.py"]
+                    stdin = StringIO(json.dumps(dict(data, hook_event_name=event)))
+                elif source == "claude-code":
+                    argv = ["notify.py"]
+                    stdin = StringIO(json.dumps(data))
+                else:
+                    argv = ["notify.py", json.dumps(dict(data, source=source, type=event))]
+                    stdin = StringIO()
+                with patch.object(notify, "load_env", return_value=env), \
+                     patch("sys.argv", argv), patch("sys.stdin", stdin), \
+                     patch.dict(notify.CHANNEL_HANDLERS, {"feishu": handler}, clear=True), \
+                     redirect_stdout(StringIO()):
+                    self.assertEqual(notify.main(), 0)
+                handler.assert_called_once()
+                record = json.loads(self.log.read_text().splitlines()[-1])
+                self.assertEqual(record["event"], logged_event)
+                self.assertEqual(handler.call_args.args[0]["_event_type"], logged_event)
+
+    def test_main_off_and_kimi_stop_loop_skip_dispatch(self):
+        for event, data, env in [
+            ("Stop", {"stop_hook_active": True}, {"NOTIFY_CHANNELS": "feishu"}),
+            ("Stop", {"cwd": "/test"}, {"NOTIFY_CHANNELS": "feishu", "NOTIFY_CHANNELS_COMPLETE": "off"}),
+            ("Notification", {"notification_type": "permission_prompt"},
+             {"NOTIFY_CHANNELS": "feishu", "NOTIFY_CHANNELS_KIMI": "feishu", "NOTIFY_CHANNELS_APPROVAL": "off"}),
+        ]:
+            with self.subTest(event=event, data=data), \
+                 patch.object(notify, "load_env", return_value=env), \
+                 patch.object(notify, "parse_input", return_value=("kimi", event, data)), \
+                 patch.object(notify, "send_notification") as send, \
+                 redirect_stderr(StringIO()):
+                self.assertEqual(notify.main(), 0)
+                send.assert_not_called()
+        self.assertFalse(self.log.exists())
+
+    def test_legacy_stop_dispatch_uses_completion_rule(self):
+        for event in ("Stop", "stop"):
+            with self.subTest(event=event), \
+                 patch.dict(notify.CHANNEL_HANDLERS, {"feishu": Mock(return_value=True)}, clear=True):
+                self.assertEqual(notify.send_notification(
+                    {"NOTIFY_CHANNELS": "email", "NOTIFY_CHANNELS_COMPLETE": "feishu"},
+                    "", "", event), {"feishu": True})
+
+    def test_unknown_event_logs_other_and_uses_global_channels(self):
+        with patch.dict(notify.CHANNEL_HANDLERS, {"email": Mock(return_value=True)}, clear=True):
+            notify.send_notification({"NOTIFY_CHANNELS": "email"}, "", "", "sensitive-event")
+        self.assertEqual(json.loads(self.log.read_text())["event"], "other")
 
     def test_send_notification_attempts_feishu_and_email(self):
         calls = []
